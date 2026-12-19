@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <title>AnaTap</title>
+    <script type="module" crossorigin src="./assets/index-EZXEWWOh.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-CpUf96Uj.css">
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+
+    <header id="prompt">
+      <div class="brand">AnaTap</div>
+      <div id="round"></div>
+      <div id="question">Loading the model…</div>
+    </header>
+
+    <div id="result" hidden>
+      <div id="result-score"></div>
+      <div id="result-answer"></div>
+      <div id="result-detail"></div>
+      <button id="next" class="primary">Next</button>
+    </div>
+
+    <div id="summary" hidden>
+      <div id="summary-total"></div>
+      <div id="summary-squares"></div>
+      <ol id="summary-rounds"></ol>
+      <div id="summary-note"></div>
+      <div class="actions">
+        <button id="share" class="primary">Copy result</button>
+        <button id="practice" class="secondary">Practice round</button>
+      </div>
+    </div>
+
+    <dialog id="credits">
+      <h2>Credits</h2>
+      <p>
+        The anatomical model is adapted from
+        <a href="https://github.com/Z-Anatomy/Models-of-human-anatomy" target="_blank" rel="noopener">Z-Anatomy</a>
+        (the libre 3D atlas of anatomy), which builds on
+        <a href="https://dbarchive.biosciencedbc.jp/en/bodyparts3d/download.html" target="_blank" rel="noopener">BodyParts3D</a>
+        (The Database Center for Life Science), using the GLB export from
+        <a href="https://github.com/Elwyn921/Acu361" target="_blank" rel="noopener">Acu361</a>.
+      </p>
+      <p>
+        The model files are shared under
+        <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener">CC BY-SA 4.0</a>.
+        Changes made here: meshes simplified and compressed; connective-tissue sheets, organ linings and lymph nodes hidden;
+        the surface figure smoothed into a mannequin.
+      </p>
+      <p class="fine">AnaTap is a game, not a medical reference. Names, colours and difficulty have not been reviewed by an anatomist.</p>
+      <form method="dialog"><button class="primary">Close</button></form>
+    </dialog>
+
+    <footer>
+      <button id="confirm" class="primary" hidden>Confirm tap</button>
+      <div id="layers" role="tablist" aria-label="Layer">
+        <span class="thumb"></span>
+        <button data-layer="surface" class="on">Surface</button>
+        <button data-layer="muscle">Muscle</button>
+        <button data-layer="skeleton">Skeleton</button>
+        <button data-layer="organs">Organs</button>
+        <button data-layer="vessels">Vessels</button>
+      </div>
+      <div id="hint"></div>
+      <button id="credits-open" class="link">Credits</button>
+      <div id="stats"></div>
+    </footer>
+
+  </body>
+</html>
