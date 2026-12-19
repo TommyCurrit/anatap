@@ -1,0 +1,1179 @@
+import '@fontsource-variable/inter';
+import * as THREE from 'three';
+import { BANK, matcher, promptFor, answerName } from './questions.js';
+import { MULTIPLIERS, dateKey, puzzleNumber, pickDaily, pickPractice, loadState, saveDay, streak } from './daily.js';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
+import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
+
+THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
+THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
+THREE.Mesh.prototype.raycast = acceleratedRaycast;
+
+// ---------------------------------------------------------------------------
+// Tunables. The model is in millimetres (body height ~1710).
+// ---------------------------------------------------------------------------
+const SCORE = {
+  hit: 100, // tap lands on the target itself
+  missMax: 85, // best possible score for a near miss (touching the target's neighbour)
+  // A miss decays as exp(-distance / falloff). The falloff grows with the target,
+  // so 10 mm off a wrist bone costs far more than 10 mm off the femur.
+  falloffPerSize: 0.5, // falloff = this x the target's characteristic size (mm)
+  falloffMin: 8,
+  falloffMax: 70,
+  pointFalloffMm: 30, // for surface landmarks defined as a point
+  wrongLayer: 0.5, // multiplier when the tap was made on the wrong layer
+  skinSlackMm: 10, // surface answers: how far to the side of the structure beneath still counts as a hit
+  skinDepthMm: 25, // surface answers: how much deeper than its shallowest point the structure may sit
+};
+
+// The five questions in play: set from the daily puzzle (or a practice deal) at start.
+let QUESTIONS = [];
+
+const LAYER_FILES = { surface: 'skin', muscle: 'muscle', skeleton: 'bone', organs: 'organ', vessels: 'vessel' };
+const LAYER_LABEL = { surface: 'surface', muscle: 'muscle', skeleton: 'skeleton', organs: 'organs', vessels: 'vessels' };
+
+// Sheets of fascia wrap whole muscle groups and hide the muscles beneath.
+const HIDE = /\bfascia\b|retinaculum/i;
+// Organ-layer wrappers and duplicates: membranes that cover the organs beneath them,
+// linings that sit inside an organ, and liver segments that overlap the whole liver.
+// Lymph nodes are left out for now: hundreds of bead-sized structures that belong to a
+// lymphatic layer of their own.
+const HIDE_ORGAN = /^Pleura$|omentum$|^Mesocolon$|^Meso-appendix$|^Mucosa of|segment of liver|nodes?(\.[lr])?$|^Node of/i;
+const TENDON = /tendon|aponeurosis|tarsus|trochlea|ligament|sheath|tract|band|linea alba|galea/i;
+
+// ---------------------------------------------------------------------------
+// Renderer, camera, controls
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(32, 1, 10, 20000);
+const HOME_TARGET = new THREE.Vector3(0, 900, 0);
+camera.position.set(0, 950, 4200);
+
+const controls = new OrbitControls(camera, canvas);
+controls.target.copy(HOME_TARGET);
+controls.enableDamping = true;
+controls.dampingFactor = 0.12;
+controls.minDistance = 120;
+controls.maxDistance = 5200;
+controls.zoomToCursor = true;
+controls.update();
+
+let dirty = true;
+controls.addEventListener('change', () => (dirty = true));
+
+let resizeTarget = null; // set once the outline pass exists
+function resize() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  // Keep the whole figure in view on tall, narrow phone screens.
+  camera.fov = w / h < 0.7 ? 40 : 32;
+  camera.updateProjectionMatrix();
+  if (resizeTarget) resizeTarget();
+  dirty = true;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------------------------------------------------------------------------
+// Painted-plate look.
+// Each structure is shaded like a painted anatomical illustration. Alongside the
+// colour, every pixel records its surface normal, a per-structure id and its depth,
+// which the outline pass below turns into drawn lines.
+// ---------------------------------------------------------------------------
+const VERT = /* glsl */ `
+  varying vec3 vN;
+  varying vec3 vV;
+  varying vec3 vW;
+  varying vec3 vNw;
+  void main() {
+    vec4 world = modelMatrix * vec4(position, 1.0);
+    vec4 mv = viewMatrix * world;
+    vW = world.xyz;
+    vNw = mat3(modelMatrix) * normal;
+    vN = normalMatrix * normal;
+    vV = -mv.xyz;
+    gl_Position = projectionMatrix * mv;
+  }`;
+
+// Painted-illustration shading: smooth light-to-shadow modelling with a soft
+// drawn core-shadow edge, a rim that darkens toward the outline, a small sheen,
+// and, on muscle, fibres that run along the muscle and pale into tendon at its ends.
+const FRAG = /* glsl */ `
+  layout(location = 1) out highp vec4 gData;
+  uniform vec3 uColor;
+  uniform vec3 uShadow;
+  uniform vec3 uTendonColor;
+  uniform vec3 uInk;
+  uniform vec3 uPaper;
+  uniform float uGhost;
+  uniform float uId;
+  uniform float uPx;
+  uniform float uDim;
+  uniform float uKind; // 0 plain, 1 muscle, 2 tendon
+  uniform float uSpec;
+  uniform vec3 uAxis;
+  uniform vec3 uAxis2;
+  uniform vec3 uCenter;
+  uniform float uHalf;
+  uniform float uTendon;
+  uniform float uSeed;
+  varying vec3 vN;
+  varying vec3 vV;
+  varying vec3 vW;
+  varying vec3 vNw;
+
+  float hash1(float x) { return fract(sin(x * 127.1 + uSeed * 311.7) * 43758.5453); }
+
+  // One family of fibre lines. s counts fibres across the muscle; each fibre gets its
+  // own offset and width so the lines look drawn rather than ruled. Lines fade out
+  // when they would be finer than a pixel.
+  float fibres(float s, out float cell) {
+    float fw = fwidth(s);
+    float i = floor(s);
+    cell = hash1(i);
+    float centre = 0.3 + 0.4 * cell;
+    float w = 0.05 + 0.09 * hash1(i * 1.7 + 3.1);
+    float line = 1.0 - smoothstep(w, w + fw * 1.3 + 0.02, abs(fract(s) - centre));
+    return line * (1.0 - smoothstep(0.3, 0.7, fw));
+  }
+
+  void main() {
+    vec3 n = normalize(vN);
+    if (!gl_FrontFacing) n = -n;
+    vec3 v = normalize(vV);
+    float ndv = clamp(dot(n, v), 0.0, 1.0);
+    if (uGhost > 0.5) {
+      float a = smoothstep(0.72, 0.97, 1.0 - ndv) * 0.45 + pow(1.0 - ndv, 2.5) * 0.18;
+      gl_FragColor = vec4(uInk, a);
+      gData = vec4(0.0);
+      #include <colorspace_fragment>
+      return;
+    }
+
+    vec3 L = normalize(vec3(-0.6, 0.55, 0.55));
+    float diff = dot(n, L) * 0.5 + 0.5;
+    float shade = smoothstep(0.18, 0.82, diff);
+    shade = mix(shade, smoothstep(0.42, 0.5, diff), 0.25);
+    float rim = smoothstep(0.0, 0.6, ndv);
+
+    vec3 base = uColor;
+    float lines = 0.0;
+    if (uKind > 0.5) {
+      vec3 rel = vW - uCenter;
+      // Fibre lines are slices through the muscle that all contain its long axis. A
+      // single set of slices smears into wood-grain rings wherever the surface runs
+      // parallel to them, so there are two sets at right angles and each pixel uses
+      // whichever cuts its surface more squarely.
+      vec3 nw = normalize(vNw);
+      vec3 g1 = normalize(uAxis2 + 0.62 * cross(uAxis, uAxis2));
+      vec3 g2 = cross(uAxis, g1);
+      float d1 = dot(nw, g1);
+      float d2 = dot(nw, g2);
+      float pick = smoothstep(-0.2, 0.2, d2 * d2 - d1 * d1);
+      float bA, bB, strand;
+      float coarse = mix(fibres(dot(rel, g2) / 7.0, bB), fibres(dot(rel, g1) / 7.0, bA), pick);
+      float fine = mix(fibres(dot(rel, g2) / 2.4 + 11.3, strand), fibres(dot(rel, g1) / 2.4 + 11.3, strand), pick);
+      float bundle = mix(bB, bA, pick);
+      if (uKind < 1.5) {
+        // Muscle belly: each muscle and each bundle is a slightly different red,
+        // and the ends pale into tendon along a ragged, interleaved edge.
+        float along = abs(dot(rel, uAxis)) / uHalf;
+        float tendon = uTendon * smoothstep(0.62, 0.92, along + (bundle - 0.5) * 0.16);
+        base *= 0.92 + 0.16 * hash1(uId);
+        base = mix(base, base * vec3(1.08, 0.9, 0.86), bundle * 0.35);
+        base = mix(base, uTendonColor, tendon);
+        lines = max(coarse * 0.5, fine * 0.32) * (1.0 - 0.5 * tendon);
+      } else {
+        lines = max(coarse * 0.24, fine * 0.15);
+      }
+    }
+
+    vec3 col = base * mix(uShadow, vec3(1.0), shade);
+    col *= mix(0.72, 1.0, rim);
+    col = mix(col, col * uShadow * 0.8, lines);
+    col += pow(max(dot(n, normalize(L + v)), 0.0), 28.0) * uSpec * vec3(1.0, 0.96, 0.9);
+    col = mix(col, uPaper, uDim); // everything but the answer fades back during the reveal
+    gl_FragColor = vec4(col, 1.0);
+    gData = vec4(n.xy, uId, length(vV));
+    #include <colorspace_fragment>
+  }`;
+
+const INK = new THREE.Color('#2b1d17');
+const uPx = { value: renderer.getPixelRatio() };
+const uDim = { value: 0 };
+const uPaper = { value: new THREE.Color('#f4f1ea') };
+const uTendonColor = { value: new THREE.Color('#f3e6cf') };
+function plate(color, opts = {}) {
+  return new THREE.ShaderMaterial({
+    vertexShader: VERT,
+    fragmentShader: FRAG,
+    uniforms: {
+      uColor: { value: new THREE.Color(color) },
+      uShadow: { value: new THREE.Vector3(...(opts.shadow || [0.75, 0.7, 0.7])) }, // tint multiplied into the shadows
+      uTendonColor,
+      uInk: { value: INK },
+      uGhost: { value: opts.ghost ? 1 : 0 },
+      uId: { value: 0 },
+      uPx,
+      uDim: opts.noDim ? { value: 0 } : uDim,
+      uPaper,
+      uKind: { value: opts.kind || 0 },
+      uSpec: { value: opts.spec || 0 },
+      uAxis: { value: new THREE.Vector3(0, 1, 0) },
+      uAxis2: { value: new THREE.Vector3(1, 0, 0) },
+      uCenter: { value: new THREE.Vector3() },
+      uHalf: { value: 1 },
+      uTendon: { value: 0 },
+      uSeed: { value: 0 },
+    },
+    side: opts.double ? THREE.DoubleSide : THREE.FrontSide,
+    transparent: !!opts.ghost,
+    depthWrite: !opts.ghost,
+    depthTest: !opts.ghost,
+  });
+}
+
+function sizeTarget() {
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  target.setSize(size.x, size.y);
+  inkPass.uniforms.uTexel.value.set(1 / size.x, 1 / size.y);
+}
+
+const REVEAL_A = new THREE.Color('#2563eb');
+const REVEAL_B = new THREE.Color('#8fd3ff');
+// On the vessel layer blue already means "vein", so the answer pulses green there.
+const REVEAL_VESSEL_A = new THREE.Color('#12a150');
+const REVEAL_VESSEL_B = new THREE.Color('#a7f3c0');
+const DIM_AMOUNT = 0.62;
+
+const MAT = {
+  // Skin is double-sided so seams between skin patches never show the page through.
+  skin: plate('#ecc0a2', { double: true, shadow: [0.72, 0.56, 0.52], spec: 0.05 }),
+  muscle: plate('#d2543d', { double: true, kind: 1, shadow: [0.6, 0.4, 0.42], spec: 0.2 }),
+  tendon: plate('#f0e3cc', { double: true, kind: 2, shadow: [0.8, 0.77, 0.8], spec: 0.12 }),
+  bone: plate('#f1e5c7', { shadow: [0.68, 0.59, 0.47], spec: 0.1 }),
+  reveal: plate('#2563eb', { double: true, noDim: true, shadow: [0.62, 0.68, 0.85], spec: 0.15 }),
+  ghost: plate('#000000', { ghost: true }),
+};
+
+// The model has no fibre-direction data, so each structure's long axis stands in for
+// it: the direction its vertices spread the most. That is right for the strap-like
+// muscles of the limbs and only approximate for fan-shaped ones (pectoralis, deltoid).
+function principalAxes(mesh) {
+  const pos = mesh.geometry.attributes.position;
+  const step = Math.max(1, Math.floor(pos.count / 400));
+  const pts = [];
+  const mean = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i += step) {
+    const p = new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
+    pts.push(p);
+    mean.add(p);
+  }
+  mean.divideScalar(pts.length);
+  const d = new THREE.Vector3();
+  const dominant = (exclude) => {
+    const c = [0, 0, 0, 0, 0, 0]; // xx xy xz yy yz zz
+    for (const p of pts) {
+      d.copy(p).sub(mean);
+      if (exclude) d.addScaledVector(exclude, -d.dot(exclude));
+      c[0] += d.x * d.x; c[1] += d.x * d.y; c[2] += d.x * d.z;
+      c[3] += d.y * d.y; c[4] += d.y * d.z; c[5] += d.z * d.z;
+    }
+    const v = new THREE.Vector3(0.31, 0.74, 0.59);
+    let value = 0;
+    for (let i = 0; i < 28; i++) {
+      v.set(c[0] * v.x + c[1] * v.y + c[2] * v.z, c[1] * v.x + c[3] * v.y + c[4] * v.z, c[2] * v.x + c[4] * v.y + c[5] * v.z);
+      value = v.length();
+      if (value < 1e-9) break;
+      v.divideScalar(value);
+    }
+    return { v, value };
+  };
+  const first = dominant(null);
+  const second = dominant(first.v);
+  second.v.addScaledVector(first.v, -second.v.dot(first.v)).normalize();
+  let lo = Infinity, hi = -Infinity;
+  for (const p of pts) {
+    const t = d.copy(p).sub(mean).dot(first.v);
+    lo = Math.min(lo, t);
+    hi = Math.max(hi, t);
+  }
+  return {
+    axis: first.v,
+    axis2: second.v,
+    center: mean.addScaledVector(first.v, (lo + hi) / 2),
+    half: Math.max((hi - lo) / 2, 1),
+    elongation: Math.sqrt(first.value / Math.max(second.value, 1e-6)),
+  };
+}
+
+// Materials are shared, so each mesh hands over its own id, fibre axes and tendon
+// amount just before it is drawn.
+let nextId = 1;
+function tagForOutline(mesh) {
+  const id = nextId++;
+  const a = principalAxes(mesh);
+  // Only clearly elongated muscles get tendon-coloured ends.
+  const tendon = mesh.userData.baseMaterial === MAT.muscle ? THREE.MathUtils.smoothstep(a.elongation, 1.6, 3.0) : 0;
+  const seed = (id * 0.6180339) % 1;
+  mesh.onBeforeRender = (_r, _s, _c, _g, material) => {
+    const u = material.uniforms;
+    if (!u || !u.uId) return;
+    u.uId.value = id;
+    u.uAxis.value.copy(a.axis);
+    u.uAxis2.value.copy(a.axis2);
+    u.uCenter.value.copy(a.center);
+    u.uHalf.value = a.half;
+    u.uTendon.value = tendon;
+    u.uSeed.value = seed;
+    material.uniformsNeedUpdate = true;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Outline pass: ink wherever the structure id, depth or surface direction jumps
+// ---------------------------------------------------------------------------
+const OVERLAY = 1; // three.js layer for things drawn on top: pin, answer marker, body ghost
+const canOutline = renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float');
+const target = new THREE.WebGLRenderTarget(4, 4, { count: 2, samples: 4, type: THREE.HalfFloatType });
+target.textures[1].minFilter = target.textures[1].magFilter = THREE.NearestFilter;
+
+const inkPass = new THREE.ShaderMaterial({
+  uniforms: {
+    tColor: { value: target.textures[0] },
+    tData: { value: target.textures[1] },
+    uTexel: { value: new THREE.Vector2() },
+    uSil: { value: 1 },
+    uInk: { value: INK },
+    uPx,
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tColor;
+    uniform sampler2D tData;
+    uniform vec2 uTexel;
+    uniform vec3 uInk;
+    uniform float uPx;
+    uniform float uSil;
+    varying vec2 vUv;
+    float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    void main() {
+      vec4 col = texture2D(tColor, vUv);
+      vec4 c = texture2D(tData, vUv);
+      vec2 o = uTexel * uPx * 0.5;
+      vec4 s1 = texture2D(tData, vUv + vec2(o.x, 0.0));
+      vec4 s2 = texture2D(tData, vUv - vec2(o.x, 0.0));
+      vec4 s3 = texture2D(tData, vUv + vec2(0.0, o.y));
+      vec4 s4 = texture2D(tData, vUv - vec2(0.0, o.y));
+      // Interior lines: between structures, at depth steps and at sharp creases.
+      float idE = max(max(abs(s1.b - c.b), abs(s2.b - c.b)), max(abs(s3.b - c.b), abs(s4.b - c.b)));
+      idE = smoothstep(0.1, 0.45, idE);
+      float dE = smoothstep(0.004, 0.012, abs(s1.a + s2.a + s3.a + s4.a - 4.0 * c.a) / max(c.a, 1.0));
+      float nE = max(max(distance(s1.rg, c.rg), distance(s2.rg, c.rg)), max(distance(s3.rg, c.rg), distance(s4.rg, c.rg)));
+      nE = smoothstep(0.4, 0.85, nE) * 0.75;
+      float inner = max(idE, max(dE, nE));
+      // Silhouette: a heavier line where the figure meets the page.
+      vec2 o2 = uTexel * uPx * 1.3;
+      float m0 = step(0.5, c.b);
+      float sil = abs(step(0.5, texture2D(tData, vUv + vec2(o2.x, 0.0)).b) - m0);
+      sil = max(sil, abs(step(0.5, texture2D(tData, vUv - vec2(o2.x, 0.0)).b) - m0));
+      sil = max(sil, abs(step(0.5, texture2D(tData, vUv + vec2(0.0, o2.y)).b) - m0));
+      sil = max(sil, abs(step(0.5, texture2D(tData, vUv - vec2(0.0, o2.y)).b) - m0));
+      // uSil is 0 on the vessel layer: a heavy outline would swallow tubes that are only
+      // a pixel or two wide, so there the lines stay inside each vessel.
+      float edge = max(inner * 0.92, sil * uSil) * mix(m0, 1.0, uSil);
+      vec3 base = col.a > 0.001 ? col.rgb / col.a : uInk;
+      // Interior lines are a deep shade of the colour they sit on, as in a painted plate;
+      // the silhouette is full ink.
+      vec3 lineCol = mix(base * mix(0.38, 0.2, uSil), uInk, max(sil, 1.0 - m0) * uSil);
+      vec3 rgb = mix(base, lineCol, edge);
+      float a = max(col.a, edge);
+      gl_FragColor = vec4(rgb * a, a);
+      #include <colorspace_fragment>
+    }`,
+  depthTest: false,
+  depthWrite: false,
+  blending: THREE.NoBlending,
+});
+const inkScene = new THREE.Scene();
+const inkQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), inkPass);
+inkQuad.frustumCulled = false;
+inkScene.add(inkQuad);
+const inkCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+resizeTarget = sizeTarget;
+sizeTarget();
+renderer.info.autoReset = false;
+
+function renderFrame() {
+  renderer.info.reset();
+  if (!canOutline) {
+    camera.layers.enableAll();
+    renderer.render(scene, camera);
+    return;
+  }
+  camera.layers.set(0);
+  renderer.setRenderTarget(target);
+  renderer.render(scene, camera);
+  renderer.setRenderTarget(null);
+  renderer.render(inkScene, inkCamera);
+  renderer.autoClear = false;
+  camera.layers.set(OVERLAY);
+  renderer.render(scene, camera);
+  renderer.autoClear = true;
+}
+
+// ---------------------------------------------------------------------------
+// Model loading
+// ---------------------------------------------------------------------------
+const layers = {}; // name -> { group, meshes[] }
+const landmarks = {};
+let ghostSkin = null;
+let activeLayer = 'surface';
+
+const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+
+// Organ colours follow the conventions of anatomical plates. First match wins.
+const ORGAN_COLORS = [
+  [/atrium|ventricle|leaflet|papillary/i, '#c23b2e'],
+  [/lobe of (right|left) lung/i, '#eba9a4'],
+  [/bronch|trachea|epiglottis/i, '#e8e1cf'],
+  [/^liver$/i, '#96503a'],
+  [/gallbladder|bile duct/i, '#6f9b4c'],
+  [/pancrea/i, '#e8c676'],
+  [/spleen/i, '#80405c'],
+  [/suprarenal/i, '#e2b04e'],
+  [/kidney/i, '#a44d3f'],
+  [/renal pelvis|ureter|bladder|urethra/i, '#ead28f'],
+  [/nodes?(\.[lr])?$|node of|tonsil|thymus/i, '#9fc48c'],
+  [/tongue/i, '#d8736a'],
+  [/colon|appendix|taenia/i, '#d9987c'],
+  [/jejunum|duodenum|ileum/i, '#eaa893'],
+  [/stomach|oesophagus|pharynx|palate|gingiva|uvula/i, '#e39f8b'],
+  [/thyroid|gland|hypophysis/i, '#d98d78'],
+  [/testis|epididymis|deferens|seminal|prostate|ejaculatory|penis/i, '#dcaa9c'],
+];
+const tinted = new Map();
+function tint(color, opts) {
+  if (!tinted.has(color)) tinted.set(color, plate(color, opts));
+  return tinted.get(color);
+}
+
+function materialFor(layer, label, group) {
+  if (layer === 'surface') return MAT.skin;
+  if (layer === 'skeleton') return MAT.bone;
+  if (layer === 'muscle') return TENDON.test(label) ? MAT.tendon : MAT.muscle;
+  if (layer === 'organs') {
+    const hit = ORGAN_COLORS.find(([re]) => re.test(label));
+    return tint(hit ? hit[1] : '#dba08f', { double: true, shadow: [0.66, 0.5, 0.5], spec: 0.25 });
+  }
+  // Vessels: arteries red, veins blue. Small branches are only named in their parent
+  // group. The pulmonary circuit is the exception: its arteries carry blue blood.
+  const text = `${label} ${group}`;
+  let vein = /vein|vena|venous|sinus/i.test(label) || (!/arter|aort|trunk|arch/i.test(label) && /vein|vena|venous|sinus/i.test(group));
+  if (/pulmonary/i.test(text)) vein = !vein;
+  return vein
+    ? tint('#3f72b8', { double: true, shadow: [0.58, 0.64, 0.82], spec: 0.25 })
+    : tint('#d63a2d', { double: true, shadow: [0.6, 0.4, 0.42], spec: 0.25 });
+}
+
+async function loadLayer(name) {
+  const gltf = await loader.loadAsync(`${import.meta.env.BASE_URL}models/${LAYER_FILES[name]}.glb`);
+  const group = gltf.scene;
+  const meshes = [];
+  group.updateMatrixWorld(true);
+  group.traverse((o) => {
+    if (!o.isMesh) return;
+    o.userData.layer = name;
+    // GLTFLoader strips dots and spaces from node names; the original is kept in userData.
+    o.userData.label = o.userData.name || o.name;
+    o.userData.group = o.userData.group_en || '';
+    o.material = materialFor(name, o.userData.label, o.userData.group);
+    o.userData.baseMaterial = o.material;
+    if (HIDE.test(o.userData.label) || (name === 'organs' && HIDE_ORGAN.test(o.userData.label))) {
+      o.visible = false;
+      return;
+    }
+    if (name === 'surface') mannequinize(o);
+    o.geometry.computeBoundsTree();
+    tagForOutline(o);
+    meshes.push(o);
+  });
+  group.visible = false;
+  scene.add(group);
+  layers[name] = { group, meshes };
+}
+
+// The source skin is an anatomically explicit male figure. For the surface layer we
+// want a neutral mannequin, so the groin is relaxed into a smooth membrane: every
+// vertex in the region is repeatedly moved to the average of its neighbours while
+// the surrounding skin stays fixed.
+const MANNEQUIN_MOVE_MM = 9;
+function mannequinize(mesh) {
+  const g = mesh.geometry;
+  const pos = g.attributes.position;
+  const nor = g.attributes.normal;
+  const idx = g.index;
+  const M = mesh.matrixWorld;
+  const inv = M.clone().invert();
+  const v = new THREE.Vector3();
+  const P = new Float32Array(pos.count * 3);
+  const region = [];
+  const inRegion = new Uint8Array(pos.count);
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i).applyMatrix4(M);
+    P.set([v.x, v.y, v.z], i * 3);
+    if (Math.abs(v.x) < 46 && v.y > 690 && v.y < 852 && v.z > -70) {
+      inRegion[i] = 1;
+      region.push(i);
+    }
+  }
+  const near = new Map(region.map((i) => [i, new Set()]));
+  // The skin is stitched from separate patches whose rims are not welded together.
+  // Rim vertices (on an edge used by only one triangle) must stay put, otherwise a
+  // patch has nothing holding it and shrinks away, leaving a hole.
+  const edgeUse = new Map();
+  for (let t = 0; t < idx.count; t += 3) {
+    const tri = [idx.getX(t), idx.getX(t + 1), idx.getX(t + 2)];
+    for (const a of tri) if (inRegion[a]) for (const b of tri) if (b !== a) near.get(a).add(b);
+    if (!tri.some((i) => inRegion[i])) continue;
+    for (let e = 0; e < 3; e++) {
+      const a = tri[e], b = tri[(e + 1) % 3];
+      const key = a < b ? a * pos.count + b : b * pos.count + a;
+      edgeUse.set(key, (edgeUse.get(key) || 0) + 1);
+    }
+  }
+  const rim = new Set();
+  for (const [key, n] of edgeUse) if (n === 1) { rim.add(Math.floor(key / pos.count)); rim.add(key % pos.count); }
+  const relax = (lists, iterations) => {
+    for (let iter = 0; iter < iterations; iter++) {
+      for (const [i, ns] of lists) {
+        let x = 0, y = 0, z = 0;
+        for (const n of ns) { x += P[n * 3]; y += P[n * 3 + 1]; z += P[n * 3 + 2]; }
+        P[i * 3] = x / ns.length; P[i * 3 + 1] = y / ns.length; P[i * 3 + 2] = z / ns.length;
+      }
+    }
+  };
+  // Trial run over the whole box: skin that is already smooth (inner thighs, lower
+  // belly) barely moves, while the protruding parts move a lot. Only those, plus a
+  // few rings of neighbours for a soft blend, are relaxed for real.
+  const P0 = P.slice();
+  const all = region.filter((i) => !rim.has(i)).map((i) => [i, [...near.get(i)]]);
+  relax(all, 400);
+  let chosen = new Set(all.map(([i]) => i).filter((i) => Math.hypot(P[i * 3] - P0[i * 3], P[i * 3 + 1] - P0[i * 3 + 1], P[i * 3 + 2] - P0[i * 3 + 2]) > MANNEQUIN_MOVE_MM));
+  for (let ring = 0; ring < 3; ring++) {
+    const grown = new Set(chosen);
+    for (const i of chosen) for (const n of near.get(i)) if (inRegion[n] && !rim.has(n)) grown.add(n);
+    chosen = grown;
+  }
+  P.set(P0);
+  relax(all.filter(([i]) => chosen.has(i)), 1500);
+  region.length = 0;
+  region.push(...chosen);
+  console.log(`[anatap] mannequin: relaxed ${chosen.size} of ${region.length} skin vertices in the box, ${rim.size} rim vertices held`);
+  for (const i of region) {
+    v.set(P[i * 3], P[i * 3 + 1], P[i * 3 + 2]).applyMatrix4(inv);
+    pos.setXYZ(i, v.x, v.y, v.z);
+  }
+  pos.needsUpdate = true;
+  if (pos.data) pos.data.needsUpdate = true;
+
+  // Recompute smooth normals in float (the stored ones are 8-bit).
+  const N = new Float32Array(pos.count * 3);
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  for (let t = 0; t < idx.count; t += 3) {
+    const ia = idx.getX(t), ib = idx.getX(t + 1), ic = idx.getX(t + 2);
+    a.fromArray(P, ia * 3); b.fromArray(P, ib * 3); c.fromArray(P, ic * 3);
+    b.sub(a); c.sub(a); b.cross(c);
+    for (const i of [ia, ib, ic]) { N[i * 3] += b.x; N[i * 3 + 1] += b.y; N[i * 3 + 2] += b.z; }
+  }
+  for (let i = 0; i < pos.count; i++) {
+    v.fromArray(N, i * 3).normalize();
+    nor.setXYZ(i, v.x, v.y, v.z);
+  }
+  nor.needsUpdate = true;
+  if (nor.data) nor.data.needsUpdate = true;
+  g.computeBoundingBox();
+  g.computeBoundingSphere();
+}
+
+function findNoseTip(skin) {
+  // Most anterior skin vertex on the head. +Z is anterior, +Y is up.
+  const pos = skin.geometry.attributes.position;
+  const v = new THREE.Vector3();
+  const best = new THREE.Vector3(0, 0, -Infinity);
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i).applyMatrix4(skin.matrixWorld);
+    if (v.y > 1500 && v.z > best.z) best.copy(v);
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------------------
+// Layers
+// ---------------------------------------------------------------------------
+const layerButtons = [...document.querySelectorAll('#layers button')];
+
+function setLayer(name) {
+  activeLayer = name;
+  for (const [k, l] of Object.entries(layers)) l.group.visible = k === name;
+  if (ghostSkin) ghostSkin.visible = name !== 'surface';
+  inkPass.uniforms.uSil.value = name === 'vessels' ? 0 : 1;
+  layerButtons.forEach((b) => b.classList.toggle('on', b.dataset.layer === name));
+  document.getElementById('layers').style.setProperty('--i', Object.keys(LAYER_FILES).indexOf(name));
+  // A pin belongs to the layer it was placed on.
+  if (pin.visible && tap && tap.layer !== name && !revealed) clearPin();
+  dirty = true;
+}
+layerButtons.forEach((b) => b.addEventListener('click', () => setLayer(b.dataset.layer)));
+
+// ---------------------------------------------------------------------------
+// Tap handling: a tap is a short press that doesn't move; anything else is a drag
+// ---------------------------------------------------------------------------
+const pin = new THREE.Mesh(
+  new THREE.SphereGeometry(1, 20, 14),
+  new THREE.MeshBasicMaterial({ color: '#111827', depthTest: false }),
+);
+pin.renderOrder = 11;
+pin.visible = false;
+scene.add(pin);
+// White halo so the pin reads against red muscle as well as pale bone.
+const halo = new THREE.Mesh(pin.geometry, new THREE.MeshBasicMaterial({ color: '#ffffff', depthTest: false }));
+halo.renderOrder = 10;
+halo.scale.setScalar(1.45);
+pin.add(halo);
+pin.layers.set(OVERLAY);
+halo.layers.set(OVERLAY);
+
+// Answer markers for surface questions, which have no structure of their own to light up.
+const markers = Array.from({ length: 4 }, () => {
+  const m = new THREE.Mesh(
+    new THREE.SphereGeometry(1, 20, 14),
+    new THREE.MeshBasicMaterial({ color: '#2563eb', depthTest: false }),
+  );
+  m.renderOrder = 9;
+  m.layers.set(OVERLAY);
+  m.visible = false;
+  scene.add(m);
+  return m;
+});
+
+const raycaster = new THREE.Raycaster();
+raycaster.firstHitOnly = true;
+const pointers = new Map();
+let tap = null; // { point, mesh, layer }
+let revealed = false;
+let ready = false;
+
+canvas.addEventListener('pointerdown', (e) => {
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now(), moved: false, multi: pointers.size > 0 });
+  if (pointers.size > 1) pointers.forEach((p) => (p.multi = true));
+});
+canvas.addEventListener('pointermove', (e) => {
+  const p = pointers.get(e.pointerId);
+  if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 8) p.moved = true;
+});
+canvas.addEventListener('pointercancel', (e) => pointers.delete(e.pointerId));
+canvas.addEventListener('pointerup', (e) => {
+  const p = pointers.get(e.pointerId);
+  pointers.delete(e.pointerId);
+  if (!p || p.moved || p.multi || performance.now() - p.t > 600) return;
+  if (!ready || revealed) return;
+  placePin(e.clientX, e.clientY);
+});
+
+function placePin(clientX, clientY) {
+  const ndc = new THREE.Vector2((clientX / window.innerWidth) * 2 - 1, -(clientY / window.innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const hit = raycaster.intersectObjects(layers[activeLayer].meshes, false)[0];
+  if (!hit) return;
+  tap = {
+    point: hit.point.clone(),
+    mesh: hit.object,
+    layer: activeLayer,
+    ray: raycaster.ray.clone(),
+    normal: hit.face ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld) : raycaster.ray.direction.clone().negate(),
+  };
+  pin.position.copy(hit.point);
+  pin.visible = true;
+  confirmBtn.hidden = false;
+  dirty = true;
+}
+
+function clearPin() {
+  tap = null;
+  pin.visible = false;
+  confirmBtn.hidden = true;
+  dirty = true;
+}
+
+// ---------------------------------------------------------------------------
+// Scoring
+// ---------------------------------------------------------------------------
+const _local = new THREE.Vector3();
+const _inv = new THREE.Matrix4();
+const _hit = { point: new THREE.Vector3(), distance: 0, faceIndex: 0 };
+
+const _closest = new THREE.Vector3();
+
+// Closest point on a mesh's surface to a world-space point. Returns the distance.
+function closestOnMesh(worldPoint, mesh, out = _closest) {
+  _inv.copy(mesh.matrixWorld).invert();
+  _local.copy(worldPoint).applyMatrix4(_inv);
+  mesh.geometry.boundsTree.closestPointToPoint(_local, _hit);
+  out.copy(_hit.point).applyMatrix4(mesh.matrixWorld);
+  return out.distanceTo(worldPoint);
+}
+
+// How far the line of sight through the tap passes from a mesh: 0 if it goes
+// straight through. Used for wrong-layer taps, so that tapping the skin directly
+// over a bone counts as "right place" rather than being charged for the depth.
+function aimDistanceToMesh(ray, mesh) {
+  _inv.copy(mesh.matrixWorld).invert();
+  const localRay = ray.clone().applyMatrix4(_inv);
+  if (mesh.geometry.boundsTree.raycastFirst(localRay, THREE.DoubleSide)) return 0;
+  // Alternate between "nearest point on the mesh" and "nearest point on the ray".
+  const onRay = tap.point.clone();
+  const onMesh = new THREE.Vector3();
+  let d = Infinity;
+  for (let i = 0; i < 4; i++) {
+    d = closestOnMesh(onRay, mesh, onMesh);
+    ray.closestPointToPoint(onMesh, onRay);
+  }
+  return Math.min(d, closestOnMesh(onRay, mesh, onMesh));
+}
+
+// The structures that count as the answer. For a surface question these are the
+// deeper structures whose overlying skin is the answer.
+function answerMeshes(q) {
+  if (q.point) return [];
+  if (!q.meshes) {
+    const where = q.over ? q.over.layer : q.layer;
+    const test = matcher((q.over || q).match);
+    q.meshes = layers[where].meshes.filter((m) => test(m.userData.label));
+  }
+  return q.meshes;
+}
+const sideOf = (mesh) => (mesh.userData.label.match(/\.([lr])$/) || [, 'mid'])[1];
+
+// For a surface question: the skin point nearest the underlying structure on each
+// side (where the answer marker goes), and how deep the structure sits there.
+let skinPoints = null;
+function skinOver(q) {
+  if (q.skin) return q.skin;
+  const skinMesh = layers.surface.meshes[0];
+  if (!skinPoints) {
+    const pos = skinMesh.geometry.attributes.position;
+    skinPoints = Array.from({ length: pos.count }, (_, i) => new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(skinMesh.matrixWorld));
+  }
+  const sides = {};
+  for (const m of answerMeshes(q)) (sides[sideOf(m)] ||= []).push(m);
+  const points = [];
+  let depth = Infinity;
+  for (const group of Object.values(sides)) {
+    const box = new THREE.Box3();
+    group.forEach((m) => box.expandByObject(m));
+    box.expandByScalar(90);
+    let best = Infinity;
+    let bestPoint = null;
+    for (const p of skinPoints) {
+      if (!box.containsPoint(p)) continue;
+      for (const m of group) {
+        const d = closestOnMesh(p, m);
+        if (d < best) { best = d; bestPoint = p; }
+      }
+    }
+    if (bestPoint) { points.push(bestPoint.clone()); depth = Math.min(depth, best); }
+  }
+  return (q.skin = { points, depth: Number.isFinite(depth) ? depth : 0 });
+}
+
+// Characteristic size of the target in mm: cube root of its bounding-box volume,
+// taken per side (a muscle split into several parts counts as one structure).
+function targetSize(q) {
+  if (q.size) return q.size;
+  const boxes = {};
+  for (const m of answerMeshes(q)) (boxes[sideOf(m)] ||= new THREE.Box3()).expandByObject(m);
+  const sizes = Object.values(boxes).map((b) => {
+    const s = b.getSize(new THREE.Vector3());
+    return Math.cbrt(s.x * s.y * s.z);
+  });
+  return (q.size = sizes.reduce((a, v) => a + v, 0) / sizes.length);
+}
+
+function falloffFor(q) {
+  if (q.point) return q.falloffMm || SCORE.pointFalloffMm;
+  return THREE.MathUtils.clamp(SCORE.falloffPerSize * targetSize(q), SCORE.falloffMin, SCORE.falloffMax);
+}
+
+function scoreTap(q) {
+  const rightLayer = tap.layer === q.layer;
+  let distance;
+  if (q.point) {
+    const d = rightLayer ? tap.point.distanceTo(landmarks[q.point]) : tap.ray.distanceToPoint(landmarks[q.point]);
+    distance = Math.max(0, d - q.radiusMm);
+  } else {
+    const targets = answerMeshes(q);
+    if (!rightLayer) {
+      // Judged by aim, so the depth between layers isn't counted as a miss.
+      distance = targets.includes(tap.mesh) ? 0 : Math.min(...targets.map((m) => aimDistanceToMesh(tap.ray, m)));
+    } else if (q.over) {
+      // Skin tap: how far to the side of the structure beneath the tap is. The offset
+      // to the structure's nearest point is split into "straight down through the skin"
+      // (depth, which is free) and "sideways" (which is the miss).
+      // A tap also can't be "over" something that is much deeper than the structure
+      // ever sits, however the skin happens to be angled there.
+      let best = Infinity;
+      const nearest = new THREE.Vector3();
+      const depth = skinOver(q).depth;
+      for (const m of targets) {
+        const d = closestOnMesh(tap.point, m, nearest);
+        nearest.sub(tap.point);
+        const sideways = nearest.addScaledVector(tap.normal, -nearest.dot(tap.normal)).length();
+        best = Math.min(best, Math.max(sideways - SCORE.skinSlackMm, d - depth - SCORE.skinDepthMm));
+      }
+      distance = Math.max(0, best);
+    } else {
+      distance = targets.includes(tap.mesh) ? 0 : Math.min(...targets.map((m) => closestOnMesh(tap.point, m)));
+    }
+  }
+  let base = distance === 0 ? SCORE.hit : SCORE.missMax * Math.exp(-distance / falloffFor(q));
+  if (!rightLayer) base *= SCORE.wrongLayer;
+  return { distance, rightLayer, base: Math.round(base), points: Math.round(base) * q.mult };
+}
+
+// ---------------------------------------------------------------------------
+// Game flow
+// ---------------------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+const confirmBtn = $('confirm');
+const roundEl = $('round');
+const questionEl = $('question');
+const resultEl = $('result');
+const summaryEl = $('summary');
+const nextBtn = $('next');
+
+const params = new URLSearchParams(location.search);
+const TODAY = /^\d{4}-\d\d-\d\d$/.test(params.get('date') || '') ? params.get('date') : dateKey(); // ?date= is for testing
+let mode = 'daily'; // or 'practice'
+let round = 0;
+let history = []; // per round: { id, base, points }
+let highlighted = [];
+let revealStart = 0;
+
+function prettyName(name) {
+  const m = name.match(/^(.*)\.([lr])$/);
+  return m ? `${m[1]} (${m[2] === 'l' ? 'left' : 'right'})` : name;
+}
+
+// A bank entry is playable if the model actually has something to tap for it.
+const playable = (entry) => !!entry.point || answerMeshes({ ...entry }).length > 0;
+const toRound = (entry, i) => ({ ...entry, ask: promptFor(entry), name: answerName(entry), mult: MULTIPLIERS[i] });
+
+function startGame(nextMode) {
+  mode = nextMode;
+  QUESTIONS = (mode === 'daily' ? pickDaily(TODAY, BANK, playable) : pickPractice(BANK, playable)).map(toRound);
+  history = [];
+  if (mode === 'daily') {
+    // Pick up where the player left off; a finished day goes straight to the summary.
+    const saved = loadState().days[TODAY];
+    if (saved && saved.rounds.every((r, i) => QUESTIONS[i] && r.id === QUESTIONS[i].id)) history = saved.rounds;
+  }
+  round = history.length;
+  summaryEl.hidden = true;
+  if (round >= QUESTIONS.length) showSummary();
+  else showQuestion();
+}
+
+function clearReveal() {
+  revealed = false;
+  uDim.value = 0;
+  resultEl.hidden = true;
+  markers.forEach((m) => (m.visible = false));
+  highlighted.forEach((m) => (m.material = m.userData.baseMaterial));
+  highlighted = [];
+  clearPin();
+}
+
+const modeLabel = () => (mode === 'daily' ? `Daily #${puzzleNumber(TODAY)}` : 'Practice');
+
+function showQuestion() {
+  const q = QUESTIONS[round];
+  clearReveal();
+  roundEl.textContent = `${modeLabel()}  ·  Round ${round + 1} of ${QUESTIONS.length}  ·  ×${q.mult}`;
+  questionEl.innerHTML = q.ask;
+  setLayer('surface');
+  flyTo(HOME_TARGET, 4200);
+}
+
+confirmBtn.addEventListener('click', () => {
+  if (!tap) return;
+  const q = QUESTIONS[round];
+  const s = scoreTap(q);
+  history.push({ id: q.id, base: s.base, points: s.points });
+  if (mode === 'daily') saveDay(TODAY, { rounds: history, done: history.length === QUESTIONS.length });
+  revealed = true;
+  revealStart = performance.now();
+  confirmBtn.hidden = true;
+
+  // Reveal: jump to the correct layer and light up the answer.
+  setLayer(q.layer);
+  const box = new THREE.Box3();
+  const spots = q.point ? [landmarks[q.point]] : q.over ? skinOver(q).points : [];
+  spots.slice(0, markers.length).forEach((p, i) => {
+    markers[i].position.copy(p);
+    markers[i].visible = true;
+    box.expandByPoint(p);
+  });
+  if (!q.point && !q.over) {
+    highlighted = answerMeshes(q).slice();
+    highlighted.forEach((m) => {
+      m.material = MAT.reveal;
+      box.expandByObject(m);
+    });
+  }
+  box.expandByPoint(tap.point);
+  const sphere = box.getBoundingSphere(new THREE.Sphere());
+  // Back off far enough that the answer and the pin both fit the narrower screen dimension.
+  const half = THREE.MathUtils.degToRad(camera.fov) / 2;
+  const narrow = Math.min(half, Math.atan(Math.tan(half) * camera.aspect));
+  flyTo(sphere.center, Math.max((sphere.radius * 1.3) / Math.sin(narrow), 380));
+
+  const where = `You tapped: ${prettyName(tap.mesh.userData.label)}, on the ${LAYER_LABEL[tap.layer]} layer.`;
+  const dist = !s.rightLayer
+    ? s.distance === 0
+      ? 'Right place, wrong layer.'
+      : `Aimed ${Math.round(s.distance)} mm off, and on the wrong layer.`
+    : s.distance === 0
+      ? 'Direct hit.'
+      : `${Math.round(s.distance)} mm from the target.`;
+  const layerNote = s.rightLayer ? '' : `\nThe answer is on the ${LAYER_LABEL[q.layer]} layer: half points.`;
+  $('result-score').innerHTML = `+${s.points} <small>${s.base} × ${q.mult}</small>`;
+  $('result-answer').textContent = q.name;
+  $('result-detail').textContent = `${dist}\n${where}${layerNote}`;
+  nextBtn.textContent = round === QUESTIONS.length - 1 ? 'See total' : 'Next';
+  resultEl.hidden = false;
+});
+
+nextBtn.addEventListener('click', () => {
+  round++;
+  if (round < QUESTIONS.length) showQuestion();
+  else showSummary();
+});
+
+const square = (base) => (base >= 80 ? '🟩' : base >= 40 ? '🟨' : '🟥');
+
+function shareText() {
+  const total = history.reduce((a, r) => a + r.points, 0);
+  const max = QUESTIONS.reduce((a, q) => a + SCORE.hit * q.mult, 0);
+  const lines = [`AnaTap #${puzzleNumber(TODAY)}  ${total}/${max}`, history.map((r) => square(r.base)).join('')];
+  if (!/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) lines.push(location.origin + location.pathname);
+  return lines.join('\n');
+}
+
+function showSummary() {
+  clearReveal();
+  revealed = true; // no tapping until a new game starts; the figure can still be explored
+  setLayer('surface');
+  flyTo(HOME_TARGET, 4200);
+  const total = history.reduce((a, r) => a + r.points, 0);
+  const max = QUESTIONS.reduce((a, q) => a + SCORE.hit * q.mult, 0);
+  roundEl.textContent = `${modeLabel()}  ·  Finished`;
+  questionEl.textContent = mode === 'daily' ? 'Come back tomorrow for a new five' : 'Practice round over';
+  $('summary-total').innerHTML = `${total} <small>of ${max}</small>`;
+  $('summary-squares').textContent = history.map((r) => square(r.base)).join(' ');
+  $('summary-rounds').replaceChildren(
+    ...QUESTIONS.map((q, i) => {
+      const li = document.createElement('li');
+      const name = document.createElement('span');
+      name.textContent = q.name;
+      const pts = document.createElement('b');
+      pts.textContent = `+${history[i].points}`;
+      li.append(name, pts);
+      return li;
+    }),
+  );
+  const days = streak(TODAY);
+  $('summary-note').textContent = mode === 'daily' ? (days > 1 ? `${days}-day streak` : 'Day 1 of your streak') : 'Practice rounds are not saved';
+  $('share').hidden = mode !== 'daily';
+  $('share').textContent = 'Copy result';
+  summaryEl.hidden = false;
+}
+
+$('share').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(shareText());
+    $('share').textContent = 'Copied';
+  } catch {
+    $('share').textContent = 'Copy failed';
+  }
+});
+$('practice').addEventListener('click', () => startGame('practice'));
+$('credits-open').addEventListener('click', () => $('credits').showModal());
+
+// Development check: which answers can actually be tapped? For each question, rays
+// are fired at the answer from 14 directions; if none ever reaches it before
+// hitting something else on its layer, the answer is buried and unplayable.
+function auditBank() {
+  const dirs = [];
+  for (const x of [-1, 0, 1]) for (const y of [-1, 0, 1]) for (const z of [-1, 0, 1]) {
+    if ((x || y || z) && Math.abs(x) + Math.abs(y) + Math.abs(z) !== 2) dirs.push(new THREE.Vector3(x, y, z).normalize());
+  }
+  const rc = new THREE.Raycaster();
+  rc.firstHitOnly = true;
+  const v = new THREE.Vector3();
+  const report = [];
+  for (const entry of BANK) {
+    if (entry.point || entry.over) continue;
+    const targets = answerMeshes({ ...entry });
+    let seen = 0;
+    let tried = 0;
+    for (const m of targets) {
+      const pos = m.geometry.attributes.position;
+      const step = Math.max(1, Math.floor(pos.count / 10));
+      for (let i = 0; i < pos.count; i += step) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld);
+        for (const d of dirs) {
+          rc.set(v.clone().addScaledVector(d, -3000), d);
+          const hit = rc.intersectObjects(layers[entry.layer].meshes, false)[0];
+          tried++;
+          if (hit && targets.includes(hit.object)) seen++;
+        }
+      }
+    }
+    report.push({ id: entry.id, tier: entry.tier, visible: tried ? seen / tried : 0 });
+  }
+  return report.sort((a, b) => a.visible - b.visible);
+}
+
+// ---------------------------------------------------------------------------
+// Camera moves
+// ---------------------------------------------------------------------------
+let fly = null;
+function flyTo(target, distance) {
+  const dir = camera.position.clone().sub(controls.target).normalize();
+  fly = {
+    t0: performance.now(),
+    fromT: controls.target.clone(),
+    toT: target.clone(),
+    fromP: camera.position.clone(),
+    toP: target.clone().addScaledVector(dir, distance),
+  };
+}
+canvas.addEventListener('pointerdown', () => (fly = null));
+canvas.addEventListener('wheel', () => (fly = null), { passive: true });
+
+// ---------------------------------------------------------------------------
+// Render loop (only draws when something changed)
+// ---------------------------------------------------------------------------
+const statsEl = $('stats');
+statsEl.hidden = !new URLSearchParams(location.search).has('debug');
+let markerPulse = 1;
+const PAN_MIN = new THREE.Vector3(-420, 0, -200);
+const PAN_MAX = new THREE.Vector3(420, 1720, 200);
+let frames = 0;
+let lastStat = performance.now();
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  if (fly) {
+    const k = Math.min(1, (now - fly.t0) / 650);
+    const e = k * k * (3 - 2 * k);
+    controls.target.lerpVectors(fly.fromT, fly.toT, e);
+    camera.position.lerpVectors(fly.fromP, fly.toP, e);
+    if (k === 1) fly = null;
+    dirty = true;
+  }
+  // Panning can't carry the view off the figure.
+  controls.target.clamp(PAN_MIN, PAN_MAX);
+  controls.update();
+  if (revealed) {
+    // Pulse the answer; ease the rest of the figure back.
+    const t = (now - revealStart) / 1000;
+    const pulse = 0.5 - 0.5 * Math.cos(t * 5.2);
+    const onVessels = !!QUESTIONS[round] && QUESTIONS[round].layer === 'vessels';
+    MAT.reveal.uniforms.uColor.value.lerpColors(onVessels ? REVEAL_VESSEL_A : REVEAL_A, onVessels ? REVEAL_VESSEL_B : REVEAL_B, pulse);
+    MAT.reveal.uniforms.uShadow.value.set(...(onVessels ? [0.6, 0.78, 0.66] : [0.62, 0.68, 0.85]));
+    uDim.value = DIM_AMOUNT * Math.min(1, t / 0.35);
+    markerPulse = 1 + 0.45 * pulse;
+    dirty = true;
+  }
+  if (!dirty) return;
+  dirty = false;
+  for (const m of [pin, ...markers]) {
+    if (m.visible) m.scale.setScalar(camera.position.distanceTo(m.position) * 0.0075 * (m === pin ? 1 : markerPulse));
+  }
+  renderFrame();
+  frames++;
+  if (now - lastStat > 1000) {
+    const info = renderer.info.render;
+    statsEl.textContent = `${Math.round((frames * 1000) / (now - lastStat))} fps while moving · ${info.calls} draws · ${(info.triangles / 1000).toFixed(0)}k tris`;
+    frames = 0;
+    lastStat = now;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+const coarse = window.matchMedia('(pointer: coarse)').matches;
+$('hint').textContent = coarse
+  ? 'Drag to rotate  ·  Pinch to zoom  ·  Two fingers to move'
+  : 'Drag to rotate  ·  Scroll to zoom  ·  Right-drag or Shift-drag to move';
+
+async function boot() {
+  const t0 = performance.now();
+  requestAnimationFrame(tick);
+  await loadLayer('surface');
+  const skin = layers.surface.meshes[0];
+  landmarks.noseTip = findNoseTip(skin);
+  ghostSkin = new THREE.Mesh(skin.geometry, MAT.ghost);
+  ghostSkin.matrixAutoUpdate = false;
+  ghostSkin.matrix.copy(skin.matrixWorld);
+  ghostSkin.raycast = () => {};
+  ghostSkin.renderOrder = 5;
+  ghostSkin.layers.set(OVERLAY);
+  ghostSkin.visible = false;
+  scene.add(ghostSkin);
+  setLayer('surface');
+
+  questionEl.textContent = 'Loading the inner layers…';
+  await Promise.all(['muscle', 'skeleton', 'organs', 'vessels'].map(loadLayer));
+  // The vessel layer reads poorly without the heart it runs to, so the four chambers
+  // from the organ layer are shown there as well.
+  for (const m of layers.organs.meshes.filter((o) => /^(Left|Right) (atrium|ventricle)$/.test(o.userData.label))) {
+    const copy = new THREE.Mesh(m.geometry, m.material);
+    copy.name = m.name;
+    copy.userData = { ...m.userData, layer: 'vessels' };
+    copy.matrixAutoUpdate = false;
+    copy.matrix.copy(m.matrixWorld);
+    layers.vessels.group.add(copy);
+    copy.updateMatrixWorld(true);
+    tagForOutline(copy);
+    layers.vessels.meshes.push(copy);
+  }
+  console.log(`[anatap] ready in ${Math.round(performance.now() - t0)} ms`, {
+    muscles: layers.muscle.meshes.length,
+    bones: layers.skeleton.meshes.length,
+  });
+  ready = true;
+  startGame('daily');
+}
+
+boot().catch((err) => {
+  console.error(err);
+  questionEl.textContent = 'The model failed to load.';
+});
+
+// Handy for poking at the spike from the console.
+window.anatap = { layers, landmarks, setLayer, camera, controls, BANK, SCORE, scoreTap, falloffFor, targetSize, auditBank, startGame, get questions() { return QUESTIONS; }, get tap() { return tap; } };

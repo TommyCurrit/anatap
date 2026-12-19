@@ -1,0 +1,4 @@
+node_modules
+dist
+# Original model downloads (47 MB); re-download from the source listed in CREDITS.md
+models/source/*.glb
