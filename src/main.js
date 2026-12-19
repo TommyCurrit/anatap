@@ -1064,6 +1064,7 @@ const TOUR_KEY = 'anatap:tour';
 const tourEl = $('tour');
 let tourStep = 0;
 const tourSteps = () => [
+  { at: 'middle', welcome: true, title: 'Welcome to AnaTap.', body: 'The daily anatomy learning game.' },
   {
     at: 'top',
     focus: 'header',
@@ -1105,10 +1106,13 @@ function showTour(i) {
   tourStep = i;
   const step = steps[i];
   tourEl.dataset.at = step.at;
-  $('tour-count').textContent = `${i + 1} of ${steps.length}`;
+  // The welcome card isn't a numbered step.
+  const numbered = steps.filter((x) => !x.welcome);
+  tourEl.classList.toggle('welcome', !!step.welcome);
+  $('tour-count').textContent = step.welcome ? '' : `${numbered.indexOf(step) + 1} of ${numbered.length}`;
   $('tour-title').textContent = step.title;
   $('tour-body').textContent = step.body;
-  $('tour-next').textContent = i === steps.length - 1 ? 'Start playing' : 'Next';
+  $('tour-next').textContent = step.welcome ? 'How to play' : i === steps.length - 1 ? 'Start playing' : 'Next';
   $('tour-skip').hidden = i === steps.length - 1;
   if (step.focus) document.querySelector(step.focus).classList.add('tour-focus');
   tourEl.hidden = false;

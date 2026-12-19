@@ -330,3 +330,8 @@ button.link:hover { color: var(--ink, #16181d); }
 header.tour-focus { z-index: 51; background: var(--page); }
 #layers.tour-focus { position: relative; z-index: 51; box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.55), var(--shadow); }
 footer:has(.tour-focus) { z-index: 51; }
+
+#tour.welcome .card { text-align: center; padding-top: 28px; }
+#tour.welcome #tour-count { display: none; }
+#tour.welcome #tour-title { font-size: 26px; margin: 0 0 8px; }
+#tour.welcome #tour-body { font-size: 16px; margin-bottom: 22px; }
