@@ -4,8 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
     <title>AnaTap</title>
-    <script type="module" crossorigin src="./assets/index-EZXEWWOh.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-CpUf96Uj.css">
+    <script type="module" crossorigin src="./assets/index-BJB58Pcf.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-ByfDsF9b.css">
   </head>
   <body>
     <canvas id="view"></canvas>
@@ -31,6 +31,18 @@
       <div class="actions">
         <button id="share" class="primary">Copy result</button>
         <button id="practice" class="secondary">Practice round</button>
+      </div>
+    </div>
+
+    <div id="tour" hidden>
+      <div class="card" role="dialog" aria-labelledby="tour-title">
+        <div id="tour-count"></div>
+        <h2 id="tour-title"></h2>
+        <p id="tour-body"></p>
+        <div class="actions">
+          <button id="tour-skip" class="secondary">Skip</button>
+          <button id="tour-next" class="primary">Next</button>
+        </div>
       </div>
     </div>
 
@@ -65,7 +77,10 @@
         <button data-layer="vessels">Vessels</button>
       </div>
       <div id="hint"></div>
-      <button id="credits-open" class="link">Credits</button>
+      <div class="links">
+        <button id="tour-open" class="link">How to play</button>
+        <button id="credits-open" class="link">Credits</button>
+      </div>
       <div id="stats"></div>
     </footer>
 
