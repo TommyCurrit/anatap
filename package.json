@@ -7,7 +7,8 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "dev": "vite",
     "build": "vite build --base=./",
-    "check-bank": "node tools/check_bank.mjs"
+    "check-bank": "node tools/check_bank.mjs",
+    "deploy": "npm run build && touch dist/.nojekyll && GH_TOKEN=$(gh auth token) node tools/push.mjs TommyCurrit/anatap gh-pages dist \"Publish site\""
   },
   "keywords": [],
   "author": "",
