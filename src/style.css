@@ -279,3 +279,54 @@ button.link:hover { color: var(--ink, #16181d); }
 #credits .fine { font-size: 12.5px; color: var(--muted); }
 #credits form { margin: 16px 0 0; }
 #credits button { width: 100%; }
+
+/* ---- First-visit tutorial ---- */
+.links { display: flex; gap: 4px; margin-top: -8px; }
+#tour {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 16px;
+  background: rgba(22, 24, 29, 0.14); /* also stops taps reaching the figure */
+}
+#tour[hidden] { display: none; }
+#tour[data-at="top"] { align-items: flex-start; padding-top: calc(env(safe-area-inset-top) + 132px); }
+#tour[data-at="bottom"] { align-items: flex-end; padding-bottom: calc(env(safe-area-inset-bottom) + 150px); }
+#tour .card {
+  position: relative;
+  width: min(100%, 380px);
+  padding: 20px 22px 18px;
+  border-radius: 24px;
+  background: #fff;
+  box-shadow: 0 24px 60px rgba(22, 24, 29, 0.28);
+  text-align: left;
+  animation: tour-in 0.22s ease-out;
+}
+@keyframes tour-in { from { opacity: 0; transform: translateY(6px) scale(0.98); } }
+/* Pointer toward the thing being described */
+#tour[data-at="top"] .card::before,
+#tour[data-at="bottom"] .card::before {
+  content: "";
+  position: absolute;
+  left: calc(50% - 9px);
+  width: 18px;
+  height: 18px;
+  background: #fff;
+  transform: rotate(45deg);
+  border-radius: 3px;
+}
+#tour[data-at="top"] .card::before { top: -8px; }
+#tour[data-at="bottom"] .card::before { bottom: -8px; }
+#tour-count { font-size: 12px; font-weight: 650; color: var(--accent); letter-spacing: 0.02em; }
+#tour-title { margin: 4px 0 6px; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+#tour-body { margin: 0 0 16px; font-size: 15px; line-height: 1.5; color: #3b4048; }
+#tour .actions button { height: 46px; font-size: 15px; }
+#tour .actions .secondary { flex: 0 0 88px; }
+#tour .actions .primary { box-shadow: none; }
+/* Lift the described control above the dimmed page */
+header.tour-focus { z-index: 51; background: var(--page); }
+#layers.tour-focus { position: relative; z-index: 51; box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.55), var(--shadow); }
+footer:has(.tour-focus) { z-index: 51; }

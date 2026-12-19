@@ -33,6 +33,18 @@
       </div>
     </div>
 
+    <div id="tour" hidden>
+      <div class="card" role="dialog" aria-labelledby="tour-title">
+        <div id="tour-count"></div>
+        <h2 id="tour-title"></h2>
+        <p id="tour-body"></p>
+        <div class="actions">
+          <button id="tour-skip" class="secondary">Skip</button>
+          <button id="tour-next" class="primary">Next</button>
+        </div>
+      </div>
+    </div>
+
     <dialog id="credits">
       <h2>Credits</h2>
       <p>
@@ -64,7 +76,10 @@
         <button data-layer="vessels">Vessels</button>
       </div>
       <div id="hint"></div>
-      <button id="credits-open" class="link">Credits</button>
+      <div class="links">
+        <button id="tour-open" class="link">How to play</button>
+        <button id="credits-open" class="link">Credits</button>
+      </div>
       <div id="stats"></div>
     </footer>
 

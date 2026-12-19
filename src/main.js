@@ -23,7 +23,7 @@ const SCORE = {
   falloffMin: 8,
   falloffMax: 70,
   pointFalloffMm: 30, // for surface landmarks defined as a point
-  wrongLayer: 0.5, // multiplier when the tap was made on the wrong layer
+  wrongLayer: 0.7, // multiplier when the tap was made on the wrong layer
   skinSlackMm: 10, // surface answers: how far to the side of the structure beneath still counts as a hit
   skinDepthMm: 25, // surface answers: how much deeper than its shallowest point the structure may sit
 };
@@ -668,6 +668,10 @@ const markers = Array.from({ length: 4 }, () => {
   return m;
 });
 
+// Tap picking: how far around the touched point to look for something nearer the
+// camera, and how much nearer (mm) it must be before it wins.
+const coarse = window.matchMedia('(pointer: coarse)').matches;
+const PICK = { radiusPx: { touch: 12, mouse: 4 }, behindMm: 12 };
 const raycaster = new THREE.Raycaster();
 raycaster.firstHitOnly = true;
 const pointers = new Map();
@@ -693,16 +697,35 @@ canvas.addEventListener('pointerup', (e) => {
 });
 
 function placePin(clientX, clientY) {
-  const ndc = new THREE.Vector2((clientX / window.innerWidth) * 2 - 1, -(clientY / window.innerHeight) * 2 + 1);
-  raycaster.setFromCamera(ndc, camera);
-  const hit = raycaster.intersectObjects(layers[activeLayer].meshes, false)[0];
+  const rect = canvas.getBoundingClientRect();
+  const cast = (dx, dy) => {
+    const ndc = new THREE.Vector2(((clientX + dx - rect.left) / rect.width) * 2 - 1, -((clientY + dy - rect.top) / rect.height) * 2 + 1);
+    raycaster.setFromCamera(ndc, camera);
+    return raycaster.intersectObjects(layers[activeLayer].meshes, false)[0];
+  };
+  // A fingertip is wider than a small bone. If the exact point slips past the edge of
+  // something in the foreground and lands on a structure well behind it (or on nothing),
+  // take the foreground structure: that is what the player saw under their finger.
+  let hit = cast(0, 0);
+  const reach = PICK.radiusPx[coarse ? 'touch' : 'mouse'];
+  let front = null;
+  for (const r of [reach / 2, reach]) {
+    for (let i = 0; i < 8; i++) {
+      const h = cast(Math.cos((i * Math.PI) / 4) * r, Math.sin((i * Math.PI) / 4) * r);
+      if (h && (!front || h.distance < front.distance)) front = h;
+    }
+    if (front && (!hit || hit.distance - front.distance > PICK.behindMm)) break;
+  }
+  if (front && (!hit || hit.distance - front.distance > PICK.behindMm)) hit = front;
   if (!hit) return;
+  cast(0, 0); // leave the ray through the point actually touched
   tap = {
     point: hit.point.clone(),
     mesh: hit.object,
     layer: activeLayer,
     ray: raycaster.ray.clone(),
     normal: hit.face ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld) : raycaster.ray.direction.clone().negate(),
+    depth: hit.distance,
   };
   pin.position.copy(hit.point);
   pin.visible = true;
@@ -738,10 +761,13 @@ function closestOnMesh(worldPoint, mesh, out = _closest) {
 // How far the line of sight through the tap passes from a mesh: 0 if it goes
 // straight through. Used for wrong-layer taps, so that tapping the skin directly
 // over a bone counts as "right place" rather than being charged for the depth.
-function aimDistanceToMesh(ray, mesh) {
+function aimDistanceToMesh(ray, mesh, info) {
   _inv.copy(mesh.matrixWorld).invert();
   const localRay = ray.clone().applyMatrix4(_inv);
-  if (mesh.geometry.boundsTree.raycastFirst(localRay, THREE.DoubleSide)) return 0;
+  if (mesh.geometry.boundsTree.raycastFirst(localRay, THREE.DoubleSide)) {
+    if (info) info.along = -Infinity;
+    return 0;
+  }
   // Alternate between "nearest point on the mesh" and "nearest point on the ray".
   const onRay = tap.point.clone();
   const onMesh = new THREE.Vector3();
@@ -750,7 +776,9 @@ function aimDistanceToMesh(ray, mesh) {
     d = closestOnMesh(onRay, mesh, onMesh);
     ray.closestPointToPoint(onMesh, onRay);
   }
-  return Math.min(d, closestOnMesh(onRay, mesh, onMesh));
+  d = Math.min(d, closestOnMesh(onRay, mesh, onMesh));
+  if (info) info.along = onRay.distanceTo(ray.origin); // how far down the line of sight the near miss is
+  return d;
 }
 
 // The structures that count as the answer. For a surface question these are the
@@ -845,6 +873,15 @@ function scoreTap(q) {
       distance = Math.max(0, best);
     } else {
       distance = targets.includes(tap.mesh) ? 0 : Math.min(...targets.map((m) => closestOnMesh(tap.point, m)));
+      // If the tap slipped past the target and landed on something behind it, the miss is
+      // how far to the side the line of sight passed, not how deep the thing behind is.
+      if (distance > 0) {
+        const info = {};
+        for (const m of targets) {
+          const side = aimDistanceToMesh(tap.ray, m, info);
+          if (side > 0 && info.along < tap.depth) distance = Math.min(distance, side);
+        }
+      }
     }
   }
   let base = distance === 0 ? SCORE.hit : SCORE.missMax * Math.exp(-distance / falloffFor(q));
@@ -957,7 +994,7 @@ confirmBtn.addEventListener('click', () => {
     : s.distance === 0
       ? 'Direct hit.'
       : `${Math.round(s.distance)} mm from the target.`;
-  const layerNote = s.rightLayer ? '' : `\nThe answer is on the ${LAYER_LABEL[q.layer]} layer: half points.`;
+  const layerNote = s.rightLayer ? '' : `\nThe answer is on the ${LAYER_LABEL[q.layer]} layer: ${Math.round(SCORE.wrongLayer * 100)}% of the points.`;
   $('result-score').innerHTML = `+${s.points} <small>${s.base} × ${q.mult}</small>`;
   $('result-answer').textContent = q.name;
   $('result-detail').textContent = `${dist}\n${where}${layerNote}`;
@@ -1020,6 +1057,74 @@ $('share').addEventListener('click', async () => {
 });
 $('practice').addEventListener('click', () => startGame('practice'));
 $('credits-open').addEventListener('click', () => $('credits').showModal());
+
+// First-visit tutorial: a short series of cards, each pointing at the part of the
+// screen it describes. "How to play" in the footer brings it back.
+const TOUR_KEY = 'anatap:tour';
+const tourEl = $('tour');
+let tourStep = 0;
+const tourSteps = () => [
+  {
+    at: 'top',
+    focus: 'header',
+    title: 'Five questions a day',
+    body: 'The question is always up here. Everyone gets the same five each day. They start easy and get harder, and the later rounds are worth more: ×1, ×1, ×2, ×2, ×3.',
+  },
+  {
+    at: 'middle',
+    title: 'Look around the body',
+    body: window.matchMedia('(pointer: coarse)').matches
+      ? 'Drag to turn the figure. Pinch to zoom in. Drag with two fingers to slide to another part of the body.'
+      : 'Drag to turn the figure. Scroll to zoom in. Right-drag or Shift-drag to slide to another part of the body.',
+  },
+  {
+    at: 'bottom',
+    focus: '#layers',
+    title: 'Choose the layer',
+    body: `Skin, muscles, bones, organs and vessels are separate layers. The question won't say which one the answer is on. That's part of the puzzle. The right spot on the wrong layer still earns ${Math.round(SCORE.wrongLayer * 100)}% of the points.`,
+  },
+  {
+    at: 'middle',
+    title: 'Tap, then confirm',
+    body: 'Tap to drop a pin, move it as often as you like, then press Confirm. A direct hit scores 100. A near miss scores less the further off you are, and small targets are less forgiving.',
+  },
+];
+
+function showTour(i) {
+  const steps = tourSteps();
+  document.querySelectorAll('.tour-focus').forEach((el) => el.classList.remove('tour-focus'));
+  if (i >= steps.length || i < 0) {
+    tourEl.hidden = true;
+    try {
+      localStorage.setItem(TOUR_KEY, '1');
+    } catch {
+      // not remembered; the tour will simply show again next visit
+    }
+    return;
+  }
+  tourStep = i;
+  const step = steps[i];
+  tourEl.dataset.at = step.at;
+  $('tour-count').textContent = `${i + 1} of ${steps.length}`;
+  $('tour-title').textContent = step.title;
+  $('tour-body').textContent = step.body;
+  $('tour-next').textContent = i === steps.length - 1 ? 'Start playing' : 'Next';
+  $('tour-skip').hidden = i === steps.length - 1;
+  if (step.focus) document.querySelector(step.focus).classList.add('tour-focus');
+  tourEl.hidden = false;
+}
+$('tour-next').addEventListener('click', () => showTour(tourStep + 1));
+$('tour-skip').addEventListener('click', () => showTour(-1));
+$('tour-open').addEventListener('click', () => showTour(0));
+function maybeShowTour() {
+  let seen = false;
+  try {
+    seen = !!localStorage.getItem(TOUR_KEY);
+  } catch {
+    // storage unavailable: show the tour
+  }
+  if (!seen) showTour(0);
+}
 
 // Development check: which answers can actually be tapped? For each question, rays
 // are fired at the answer from 14 directions; if none ever reaches it before
@@ -1126,7 +1231,6 @@ function tick(now) {
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
-const coarse = window.matchMedia('(pointer: coarse)').matches;
 $('hint').textContent = coarse
   ? 'Drag to rotate  ·  Pinch to zoom  ·  Two fingers to move'
   : 'Drag to rotate  ·  Scroll to zoom  ·  Right-drag or Shift-drag to move';
@@ -1168,6 +1272,7 @@ async function boot() {
   });
   ready = true;
   startGame('daily');
+  maybeShowTour();
 }
 
 boot().catch((err) => {
