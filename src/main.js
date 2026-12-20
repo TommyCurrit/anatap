@@ -26,7 +26,7 @@ const SCORE = {
   wrongLayer: 0.7, // multiplier when the tap was made on the wrong layer
   regionMax: 30, // most a miss can earn just for being in the right part of the body
   regionFalloffMm: 180, // how fast that fades with distance from the target
-  skinSlackMm: 10, // surface answers: how far to the side of the structure beneath still counts as a hit
+  skinSlackMm: 15, // surface answers: how far to the side of the structure beneath still counts as a hit
   skinDepthMm: 25, // surface answers: how much deeper than its shallowest point the structure may sit
 };
 
@@ -521,7 +521,7 @@ async function loadLayer(name) {
       o.visible = false;
       return;
     }
-    if (name === 'surface' && MANNEQUIN) mannequinize(o);
+    if (name === 'surface') MANNEQUIN ? mannequinize(o) : smoothNormals(o);
     o.geometry.computeBoundsTree();
     tagForOutline(o);
     meshes.push(o);
@@ -607,7 +607,25 @@ function mannequinize(mesh) {
   pos.needsUpdate = true;
   if (pos.data) pos.data.needsUpdate = true;
 
-  // Recompute smooth normals in float (the stored ones are 8-bit).
+  smoothNormals(mesh, P);
+}
+
+// The stored skin normals are 8-bit, which shows as small dark facets where patches
+// of the mesh meet, so they are rebuilt in float from the triangles. P is the
+// world-space vertex positions, if already to hand.
+function smoothNormals(mesh, P) {
+  const g = mesh.geometry;
+  const pos = g.attributes.position;
+  const nor = g.attributes.normal;
+  const idx = g.index;
+  const v = new THREE.Vector3();
+  if (!P) {
+    P = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
+      P.set([v.x, v.y, v.z], i * 3);
+    }
+  }
   const N = new Float32Array(pos.count * 3);
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
   for (let t = 0; t < idx.count; t += 3) {
@@ -870,6 +888,7 @@ function falloffFor(q) {
   return THREE.MathUtils.clamp(SCORE.falloffPerSize * targetSize(q), SCORE.falloffMin, SCORE.falloffMax);
 }
 
+const _inward = new THREE.Ray();
 function scoreTap(q) {
   const rightLayer = tap.layer === q.layer;
   let distance;
@@ -893,7 +912,15 @@ function scoreTap(q) {
       for (const m of targets) {
         const d = closestOnMesh(tap.point, m, nearest);
         nearest.sub(tap.point);
-        const sideways = nearest.addScaledVector(tap.normal, -nearest.dot(tap.normal)).length();
+        // Sideways is the lesser of two readings, because the offset to the nearest point
+        // overstates it on a curved structure: the offset across the skin, and how far the
+        // line straight in through the skin passes from the structure.
+        _inward.origin.copy(tap.point).addScaledVector(tap.normal, 2);
+        _inward.direction.copy(tap.normal).negate();
+        const sideways = Math.min(
+          nearest.addScaledVector(tap.normal, -nearest.dot(tap.normal)).length(),
+          aimDistanceToMesh(_inward, m),
+        );
         best = Math.min(best, Math.max(sideways - SCORE.skinSlackMm, d - depth - SCORE.skinDepthMm));
       }
       distance = Math.max(0, best);
