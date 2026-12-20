@@ -221,8 +221,13 @@ button.primary:active { transform: scale(0.97); }
 
 [hidden] { display: none !important; }
 
-#result-answer { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; margin-top: 10px; text-wrap: balance; }
-#result-answer + #result-detail { margin-top: 4px; }
+#result.measuring { visibility: hidden; animation: none; }
+#result-rows { margin: 14px 0 0; }
+#result-rows dt { font-size: 11.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); margin-top: 10px; }
+#result-rows dd { margin: 2px 0 0; text-wrap: balance; }
+#result-chose { font-size: 15px; color: #3b4250; }
+#result-answer { font-size: 20px; font-weight: 750; letter-spacing: -0.015em; }
+#result-detail { font-size: 12.5px; color: var(--muted); margin: 12px 0 14px; }
 
 #summary { width: min(92vw, 400px); }
 #summary-total { font-size: 44px; font-weight: 750; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; line-height: 1; }

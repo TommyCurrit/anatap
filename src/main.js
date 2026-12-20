@@ -656,13 +656,20 @@ pin.layers.set(OVERLAY);
 halo.layers.set(OVERLAY);
 
 // Answer markers for surface questions, which have no structure of their own to light up.
+const markerMaterial = new THREE.MeshBasicMaterial({ color: '#2563eb', depthTest: false });
+const haloMaterial = new THREE.MeshBasicMaterial({ color: '#ffffff', depthTest: false });
 const markers = Array.from({ length: 4 }, () => {
   const m = new THREE.Mesh(
     new THREE.SphereGeometry(1, 20, 14),
-    new THREE.MeshBasicMaterial({ color: '#2563eb', depthTest: false }),
+    markerMaterial,
   );
   m.renderOrder = 9;
   m.layers.set(OVERLAY);
+  const ring = new THREE.Mesh(m.geometry, haloMaterial);
+  ring.renderOrder = 8;
+  ring.scale.setScalar(1.4);
+  ring.layers.set(OVERLAY);
+  m.add(ring);
   m.visible = false;
   scene.add(m);
   return m;
@@ -907,6 +914,7 @@ let round = 0;
 let history = []; // per round: { id, base, points }
 let highlighted = [];
 let revealStart = 0;
+let lit = false; // the answer is highlighted (partway through the reveal onward)
 
 function prettyName(name) {
   const m = name.match(/^(.*)\.([lr])$/);
@@ -933,6 +941,9 @@ function startGame(nextMode) {
 }
 
 function clearReveal() {
+  revealRun++; // abandons a reveal sequence still in progress
+  controls.enabled = true;
+  lit = false;
   revealed = false;
   uDim.value = 0;
   resultEl.hidden = true;
@@ -950,56 +961,188 @@ function showQuestion() {
   roundEl.textContent = `${modeLabel()}  ·  Round ${round + 1} of ${QUESTIONS.length}  ·  ×${q.mult}`;
   questionEl.innerHTML = q.ask;
   setLayer('surface');
-  flyTo(HOME_TARGET, 4200);
+  // Each question starts from the same front view, wherever the last reveal ended up.
+  flyTo(HOME_TARGET, 4200, { dir: new THREE.Vector3(0, 0, 1) });
 }
 
-confirmBtn.addEventListener('click', () => {
-  if (!tap) return;
+// ---------------------------------------------------------------------------
+// Reveal: a short sequence after the tap is confirmed. Pull back so the tap and the
+// answer are both in view, switch to the answer's layer if the player was on another
+// one, drop a marker on the answer, then move in on it and show the score card.
+// ---------------------------------------------------------------------------
+const quick = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const wait = (ms) => new Promise((r) => setTimeout(r, quick ? 0 : ms));
+const VIEW_DIRS = [[0, 0, 1], [0, 0, -1], [1, 0, 0], [-1, 0, 0], [1, 0, 1], [-1, 0, 1], [1, 0, -1], [-1, 0, -1], [0, 0.6, 1], [0, 0.6, -1]].map((d) =>
+  new THREE.Vector3(...d).normalize(),
+);
+const _from = new THREE.Vector3();
+
+// What the reveal points at: the part of the answer nearest the tap (one side of a
+// paired structure), as sample points on its surface plus a bounding sphere.
+function answerFocus(q) {
+  const samples = [];
+  const box = new THREE.Box3();
+  let meshes = [];
+  if (q.point || q.over) {
+    const spots = q.point ? [landmarks[q.point]] : skinOver(q).points;
+    const spot = spots.slice().sort((a, b) => a.distanceTo(tap.point) - b.distanceTo(tap.point))[0];
+    samples.push(spot.clone());
+    box.expandByPoint(spot);
+    box.expandByScalar(60);
+    meshes = layers.surface.meshes;
+  } else {
+    const sides = {};
+    for (const m of answerMeshes(q)) (sides[sideOf(m)] ||= []).push(m);
+    let best = Infinity;
+    for (const group of Object.values(sides)) {
+      const d = Math.min(...group.map((m) => closestOnMesh(tap.point, m)));
+      if (d < best) { best = d; meshes = group; }
+    }
+    for (const m of meshes) {
+      box.expandByObject(m);
+      const pos = m.geometry.attributes.position;
+      const step = Math.max(1, Math.floor(pos.count / 10));
+      for (let i = 0; i < pos.count; i += step) samples.push(new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld));
+    }
+  }
+  return { samples, meshes, sphere: box.getBoundingSphere(new THREE.Sphere()), isSpot: !!(q.point || q.over) };
+}
+
+// Which of the focus's sample points can be seen from a direction, on the answer's layer.
+function visibleSamples(q, focus, dir) {
+  const seen = [];
+  for (const p of focus.samples) {
+    _from.copy(p).addScaledVector(dir, 2500);
+    raycaster.set(_from, dir.clone().negate());
+    const hit = raycaster.intersectObjects(layers[q.layer].meshes, false)[0];
+    if (hit && (hit.point.distanceTo(p) < 4 || (!focus.isSpot && focus.meshes.includes(hit.object)))) seen.push(p);
+  }
+  return seen;
+}
+
+// Keep the player's viewing angle if the answer shows from there; otherwise turn to
+// the standard view that shows the most of it.
+function answerView(q, focus) {
+  const current = camera.position.clone().sub(controls.target).normalize();
+  let best = { dir: current, seen: visibleSamples(q, focus, current) };
+  if (best.seen.length < Math.max(1, focus.samples.length * 0.35)) {
+    for (const dir of VIEW_DIRS) {
+      const seen = visibleSamples(q, focus, dir);
+      const better = seen.length > best.seen.length || (seen.length === best.seen.length && seen.length && dir.dot(current) > best.dir.dot(current));
+      if (better) best = { dir, seen };
+    }
+  }
+  // The marker goes on the visible point nearest the middle of the structure.
+  const pool = best.seen.length ? best.seen : focus.samples;
+  const spot = pool.slice().sort((a, b) => a.distanceTo(focus.sphere.center) - b.distanceTo(focus.sphere.center))[0];
+  return { dir: best.dir, spot };
+}
+
+// Where to put the camera so a sphere sits inside the part of the screen left free
+// between the question and the score card (measured in advance).
+function frameInFreeArea(sphere, dir, freeRect, pad, minDistance) {
+  const rect = canvas.getBoundingClientRect();
+  const half = THREE.MathUtils.degToRad(camera.fov) / 2;
+  const fracY = Math.max(0.2, freeRect.height / rect.height);
+  const fracX = Math.max(0.2, freeRect.width / rect.width);
+  const narrow = Math.min(Math.atan(Math.tan(half) * fracY), Math.atan(Math.tan(half) * camera.aspect * fracX));
+  const distance = Math.max((sphere.radius * pad) / Math.sin(narrow), minDistance);
+  // Shift the look-at point so the sphere lands at the centre of the free area.
+  const ndcY = 1 - ((freeRect.top + freeRect.height / 2 - rect.top) / rect.height) * 2;
+  const right = new THREE.Vector3().crossVectors(camera.up, dir).normalize();
+  const up = new THREE.Vector3().crossVectors(dir, right).normalize();
+  const target = sphere.center.clone().addScaledVector(up, -ndcY * distance * Math.tan(half));
+  return { target, distance };
+}
+
+function fillResultCard(q, s) {
+  const chose = prettyName(tap.mesh.userData.label);
+  $('result-score').innerHTML = `+${s.points} <small>${s.base} × ${q.mult}</small>`;
+  $('result-chose').textContent = s.rightLayer ? chose : `${chose}, on the ${LAYER_LABEL[tap.layer]} layer`;
+  $('result-answer').textContent = q.name;
+  const notes = [];
+  if (s.distance === 0) notes.push(s.rightLayer ? 'Direct hit' : 'Right place');
+  else notes.push(`${Math.round(s.distance)} mm off`);
+  const layerName = LAYER_LABEL[q.layer];
+  notes.push(`${layerName[0].toUpperCase()}${layerName.slice(1)} layer`);
+  if (!s.rightLayer) notes.push(`wrong layer earns ${Math.round(SCORE.wrongLayer * 100)}%`);
+  $('result-detail').textContent = notes.join('  ·  ');
+  nextBtn.textContent = round === QUESTIONS.length - 1 ? 'See total' : 'Next';
+}
+
+// The screen area the answer should sit in once the card is up.
+function freeArea() {
+  resultEl.classList.add('measuring');
+  resultEl.hidden = false;
+  const card = resultEl.getBoundingClientRect();
+  resultEl.hidden = true;
+  resultEl.classList.remove('measuring');
+  const rect = canvas.getBoundingClientRect();
+  const top = questionEl.getBoundingClientRect().bottom + 12;
+  const bottom = Math.max(top + 80, card.top - 16);
+  return { top, height: bottom - top, left: rect.left, width: rect.width };
+}
+
+let revealRun = 0;
+confirmBtn.addEventListener('click', async () => {
+  if (!tap || revealed) return;
   const q = QUESTIONS[round];
   const s = scoreTap(q);
   history.push({ id: q.id, base: s.base, points: s.points });
   if (mode === 'daily') saveDay(TODAY, { rounds: history, done: history.length === QUESTIONS.length });
   revealed = true;
-  revealStart = performance.now();
   confirmBtn.hidden = true;
+  const run = ++revealRun;
+  const stale = () => run !== revealRun;
+  controls.enabled = false;
+  fillResultCard(q, s);
+  const free = freeArea();
 
-  // Reveal: jump to the correct layer and light up the answer.
-  setLayer(q.layer);
-  const box = new THREE.Box3();
-  const spots = q.point ? [landmarks[q.point]] : q.over ? skinOver(q).points : [];
+  const focus = answerFocus(q);
+  const view = answerView(q, focus);
+  const startDistance = camera.position.distanceTo(controls.target);
+
+  // 1. Context: the tap and the answer together, from far enough back to see where on the body they are.
+  const both = new THREE.Box3().setFromPoints([tap.point]).expandByPoint(focus.sphere.center).expandByScalar(focus.sphere.radius);
+  const context = frameInFreeArea(both.getBoundingSphere(new THREE.Sphere()), view.dir, free, 1.5, 1500);
+  const alreadyThere = startDistance >= context.distance * 0.85 && view.dir.dot(camera.position.clone().sub(controls.target).normalize()) > 0.97;
+  await flyTo(context.target, Math.max(context.distance, Math.min(startDistance, 4200)), { dir: view.dir, ms: alreadyThere ? 450 : 800 });
+  if (stale()) return;
+
+  // 2. Wrong layer: switch to the right one, where the player can watch it happen.
+  if (!s.rightLayer) {
+    await wait(200);
+    if (stale()) return;
+    setLayer(q.layer);
+    await wait(550);
+    if (stale()) return;
+  }
+
+  // 3. The correct tap goes down and the answer lights up.
+  const spots = q.point ? [landmarks[q.point]] : q.over ? skinOver(q).points : [view.spot];
+  markerMaterial.color.set(q.layer === 'vessels' ? '#059669' : '#2563eb');
   spots.slice(0, markers.length).forEach((p, i) => {
     markers[i].position.copy(p);
     markers[i].visible = true;
-    box.expandByPoint(p);
   });
   if (!q.point && !q.over) {
     highlighted = answerMeshes(q).slice();
-    highlighted.forEach((m) => {
-      m.material = MAT.reveal;
-      box.expandByObject(m);
-    });
+    highlighted.forEach((m) => (m.material = MAT.reveal));
   }
-  box.expandByPoint(tap.point);
-  const sphere = box.getBoundingSphere(new THREE.Sphere());
-  // Back off far enough that the answer and the pin both fit the narrower screen dimension.
-  const half = THREE.MathUtils.degToRad(camera.fov) / 2;
-  const narrow = Math.min(half, Math.atan(Math.tan(half) * camera.aspect));
-  flyTo(sphere.center, Math.max((sphere.radius * 1.3) / Math.sin(narrow), 380));
+  lit = true;
+  revealStart = performance.now();
+  dirty = true;
+  await wait(700);
+  if (stale()) return;
 
-  const where = `You tapped: ${prettyName(tap.mesh.userData.label)}, on the ${LAYER_LABEL[tap.layer]} layer.`;
-  const dist = !s.rightLayer
-    ? s.distance === 0
-      ? 'Right place, wrong layer.'
-      : `Aimed ${Math.round(s.distance)} mm off, and on the wrong layer.`
-    : s.distance === 0
-      ? 'Direct hit.'
-      : `${Math.round(s.distance)} mm from the target.`;
-  const layerNote = s.rightLayer ? '' : `\nThe answer is on the ${LAYER_LABEL[q.layer]} layer: ${Math.round(SCORE.wrongLayer * 100)}% of the points.`;
-  $('result-score').innerHTML = `+${s.points} <small>${s.base} × ${q.mult}</small>`;
-  $('result-answer').textContent = q.name;
-  $('result-detail').textContent = `${dist}\n${where}${layerNote}`;
-  nextBtn.textContent = round === QUESTIONS.length - 1 ? 'See total' : 'Next';
+  // 4. In on the answer, framed above where the card will sit.
+  const detail = frameInFreeArea(focus.sphere, view.dir, free, 1.5, 420);
+  await flyTo(detail.target, detail.distance, { dir: view.dir, ms: 900 });
+  if (stale()) return;
+
+  // 5. Score card.
   resultEl.hidden = false;
+  controls.enabled = true;
 });
 
 nextBtn.addEventListener('click', () => {
@@ -1169,18 +1312,39 @@ function auditBank() {
 // Camera moves
 // ---------------------------------------------------------------------------
 let fly = null;
-function flyTo(target, distance) {
-  const dir = camera.position.clone().sub(controls.target).normalize();
-  fly = {
-    t0: performance.now(),
-    fromT: controls.target.clone(),
-    toT: target.clone(),
-    fromP: camera.position.clone(),
-    toP: target.clone().addScaledVector(dir, distance),
-  };
+// Moves the camera to look at `target` from `distance`, keeping the viewing direction
+// unless `dir` is given. Resolves when the move ends or is interrupted.
+function flyTo(target, distance, { dir, ms = 650 } = {}) {
+  endFly();
+  const fromDir = camera.position.clone().sub(controls.target);
+  const fromD = fromDir.length();
+  fromDir.normalize();
+  return new Promise((resolve) => {
+    fly = {
+      t0: performance.now(),
+      ms: quick ? 1 : ms,
+      fromT: controls.target.clone(),
+      toT: target.clone(),
+      fromDir,
+      turn: new THREE.Quaternion().setFromUnitVectors(fromDir, (dir || fromDir).clone().normalize()),
+      fromD,
+      toD: distance,
+      resolve,
+    };
+  });
 }
-canvas.addEventListener('pointerdown', () => (fly = null));
-canvas.addEventListener('wheel', () => (fly = null), { passive: true });
+function endFly() {
+  if (!fly) return;
+  const done = fly.resolve;
+  fly = null;
+  done();
+}
+const _turn = new THREE.Quaternion();
+const _noTurn = new THREE.Quaternion();
+const _dir = new THREE.Vector3();
+// A drag or scroll takes over from a camera move, except during the reveal sequence.
+canvas.addEventListener('pointerdown', () => controls.enabled && endFly());
+canvas.addEventListener('wheel', () => controls.enabled && endFly(), { passive: true });
 
 // ---------------------------------------------------------------------------
 // Render loop (only draws when something changed)
@@ -1196,17 +1360,19 @@ let lastStat = performance.now();
 function tick(now) {
   requestAnimationFrame(tick);
   if (fly) {
-    const k = Math.min(1, (now - fly.t0) / 650);
+    const k = Math.min(1, (now - fly.t0) / fly.ms);
     const e = k * k * (3 - 2 * k);
     controls.target.lerpVectors(fly.fromT, fly.toT, e);
-    camera.position.lerpVectors(fly.fromP, fly.toP, e);
-    if (k === 1) fly = null;
+    _dir.copy(fly.fromDir).applyQuaternion(_turn.slerpQuaternions(_noTurn, fly.turn, e));
+    // Distance eases in proportion, so a long pull-back doesn't rush at the start.
+    camera.position.copy(controls.target).addScaledVector(_dir, fly.fromD * Math.pow(fly.toD / fly.fromD, e));
+    if (k === 1) endFly();
     dirty = true;
   }
-  // Panning can't carry the view off the figure.
-  controls.target.clamp(PAN_MIN, PAN_MAX);
+  // Panning can't carry the view off the figure (the reveal may frame past the edge).
+  if (!lit) controls.target.clamp(PAN_MIN, PAN_MAX);
   controls.update();
-  if (revealed) {
+  if (lit) {
     // Pulse the answer; ease the rest of the figure back.
     const t = (now - revealStart) / 1000;
     const pulse = 0.5 - 0.5 * Math.cos(t * 5.2);
@@ -1214,7 +1380,8 @@ function tick(now) {
     MAT.reveal.uniforms.uColor.value.lerpColors(onVessels ? REVEAL_VESSEL_A : REVEAL_A, onVessels ? REVEAL_VESSEL_B : REVEAL_B, pulse);
     MAT.reveal.uniforms.uShadow.value.set(...(onVessels ? [0.6, 0.78, 0.66] : [0.62, 0.68, 0.85]));
     uDim.value = DIM_AMOUNT * Math.min(1, t / 0.35);
-    markerPulse = 1 + 0.45 * pulse;
+    // The marker drops in large and settles, then pulses gently.
+    markerPulse = (1 + 0.3 * pulse) * (1 + 1.6 * Math.pow(Math.max(0, 1 - t / 0.4), 2));
     dirty = true;
   }
   if (!dirty) return;
