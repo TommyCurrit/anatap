@@ -117,6 +117,7 @@ const FRAG = /* glsl */ `
   uniform vec3 uInk;
   uniform vec3 uPaper;
   uniform float uGhost;
+  uniform float uSoft;
   uniform float uId;
   uniform float uPx;
   uniform float uDim;
@@ -205,7 +206,10 @@ const FRAG = /* glsl */ `
     col += pow(max(dot(n, normalize(L + v)), 0.0), 28.0) * uSpec * vec3(1.0, 0.96, 0.9);
     col = mix(col, uPaper, uDim); // everything but the answer fades back during the reveal
     gl_FragColor = vec4(col, 1.0);
-    gData = vec4(n.xy, uId, length(vV));
+    // Skin of the groin is flagged (by offsetting the stored normal) so the outline pass
+    // draws its lines faint and thin: modelled by shading, like the chest, not inked.
+    float soft = uSoft * step(abs(vW.x), 52.0) * step(690.0, vW.y) * step(vW.y, 862.0) * step(-25.0, vW.z);
+    gData = vec4(n.x + 4.0 * soft, n.y, uId, length(vV));
     #include <colorspace_fragment>
   }`;
 
@@ -224,6 +228,7 @@ function plate(color, opts = {}) {
       uTendonColor,
       uInk: { value: INK },
       uGhost: { value: opts.ghost ? 1 : 0 },
+      uSoft: { value: opts.soft ? 1 : 0 },
       uId: { value: 0 },
       uPx,
       uDim: opts.noDim ? { value: 0 } : uDim,
@@ -259,7 +264,7 @@ const DIM_AMOUNT = 0.62;
 
 const MAT = {
   // Skin is double-sided so seams between skin patches never show the page through.
-  skin: plate('#ecc0a2', { double: true, shadow: [0.72, 0.56, 0.52], spec: 0.05 }),
+  skin: plate('#ecc0a2', { double: true, shadow: [0.72, 0.56, 0.52], spec: 0.05, soft: true }),
   muscle: plate('#d2543d', { double: true, kind: 1, shadow: [0.6, 0.4, 0.42], spec: 0.2 }),
   tendon: plate('#f0e3cc', { double: true, kind: 2, shadow: [0.8, 0.77, 0.8], spec: 0.12 }),
   bone: plate('#f1e5c7', { shadow: [0.68, 0.59, 0.47], spec: 0.1 }),
@@ -370,14 +375,23 @@ const inkPass = new THREE.ShaderMaterial({
     uniform float uSil;
     varying vec2 vUv;
     float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    // Reads the data texture, taking the "soft lines" flag back out of the normal.
+    float soft = 0.0;
+    vec4 data(vec2 uv) {
+      vec4 d = texture2D(tData, uv);
+      float f = step(2.0, d.r);
+      soft = max(soft, f);
+      d.r -= 4.0 * f;
+      return d;
+    }
     void main() {
       vec4 col = texture2D(tColor, vUv);
-      vec4 c = texture2D(tData, vUv);
+      vec4 c = data(vUv);
       vec2 o = uTexel * uPx * 0.5;
-      vec4 s1 = texture2D(tData, vUv + vec2(o.x, 0.0));
-      vec4 s2 = texture2D(tData, vUv - vec2(o.x, 0.0));
-      vec4 s3 = texture2D(tData, vUv + vec2(0.0, o.y));
-      vec4 s4 = texture2D(tData, vUv - vec2(0.0, o.y));
+      vec4 s1 = data(vUv + vec2(o.x, 0.0));
+      vec4 s2 = data(vUv - vec2(o.x, 0.0));
+      vec4 s3 = data(vUv + vec2(0.0, o.y));
+      vec4 s4 = data(vUv - vec2(0.0, o.y));
       // Interior lines: between structures, at depth steps and at sharp creases.
       float idE = max(max(abs(s1.b - c.b), abs(s2.b - c.b)), max(abs(s3.b - c.b), abs(s4.b - c.b)));
       idE = smoothstep(0.1, 0.45, idE);
@@ -388,17 +402,18 @@ const inkPass = new THREE.ShaderMaterial({
       // Silhouette: a heavier line where the figure meets the page.
       vec2 o2 = uTexel * uPx * 1.3;
       float m0 = step(0.5, c.b);
-      float sil = abs(step(0.5, texture2D(tData, vUv + vec2(o2.x, 0.0)).b) - m0);
-      sil = max(sil, abs(step(0.5, texture2D(tData, vUv - vec2(o2.x, 0.0)).b) - m0));
-      sil = max(sil, abs(step(0.5, texture2D(tData, vUv + vec2(0.0, o2.y)).b) - m0));
-      sil = max(sil, abs(step(0.5, texture2D(tData, vUv - vec2(0.0, o2.y)).b) - m0));
+      float sil = abs(step(0.5, data(vUv + vec2(o2.x, 0.0)).b) - m0);
+      sil = max(sil, abs(step(0.5, data(vUv - vec2(o2.x, 0.0)).b) - m0));
+      sil = max(sil, abs(step(0.5, data(vUv + vec2(0.0, o2.y)).b) - m0));
+      sil = max(sil, abs(step(0.5, data(vUv - vec2(0.0, o2.y)).b) - m0));
       // uSil is 0 on the vessel layer: a heavy outline would swallow tubes that are only
       // a pixel or two wide, so there the lines stay inside each vessel.
-      float edge = max(inner * 0.92, sil * uSil) * mix(m0, 1.0, uSil);
+      float edge = max(inner * 0.92, sil * uSil) * mix(m0, 1.0, uSil) * mix(1.0, 0.3, soft);
       vec3 base = col.a > 0.001 ? col.rgb / col.a : uInk;
       // Interior lines are a deep shade of the colour they sit on, as in a painted plate;
       // the silhouette is full ink.
       vec3 lineCol = mix(base * mix(0.38, 0.2, uSil), uInk, max(sil, 1.0 - m0) * uSil);
+      lineCol = mix(lineCol, (col.a > 0.001 ? base : vec3(0.75, 0.55, 0.47)) * 0.6, soft);
       vec3 rgb = mix(base, lineCol, edge);
       float a = max(col.a, edge);
       gl_FragColor = vec4(rgb * a, a);
@@ -506,7 +521,7 @@ async function loadLayer(name) {
       o.visible = false;
       return;
     }
-    if (name === 'surface') mannequinize(o);
+    if (name === 'surface' && MANNEQUIN) mannequinize(o);
     o.geometry.computeBoundsTree();
     tagForOutline(o);
     meshes.push(o);
@@ -521,6 +536,8 @@ async function loadLayer(name) {
 // vertex in the region is repeatedly moved to the average of its neighbours while
 // the surrounding skin stays fixed.
 const MANNEQUIN_MOVE_MM = 9;
+// The surface figure is shown as modelled. ?figure=mannequin brings back the smoothed version.
+const MANNEQUIN = new URLSearchParams(location.search).get('figure') === 'mannequin';
 function mannequinize(mesh) {
   const g = mesh.geometry;
   const pos = g.attributes.position;

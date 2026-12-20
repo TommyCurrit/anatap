@@ -14,8 +14,8 @@ The files in `models/source/` and `public/models/` are adapted from third-party 
 
 `public/models/*.glb` were produced from `models/source/*.glb` with gltf-transform:
 mesh simplification (muscle and bone ratio 0.35, organ ratio 0.6, error 0.0004; vessels not simplified), quantization and meshopt compression.
-Node names and `extras` are unchanged. At runtime the viewer hides fascia and retinaculum sheets, organ membranes and linings, liver segments and lymph nodes,
-and smooths the groin of the skin mesh.
+Node names and `extras` are unchanged. At runtime the viewer hides fascia and retinaculum sheets, organ membranes and linings, liver segments and lymph nodes.
+The skin mesh is shown as modelled; `?figure=mannequin` smooths its groin at runtime instead.
 
 Because the model is share-alike, anything distributed that includes these files (or adaptations of them)
 must carry this attribution and the same license.
