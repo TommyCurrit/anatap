@@ -24,6 +24,8 @@ const SCORE = {
   falloffMax: 70,
   pointFalloffMm: 30, // for surface landmarks defined as a point
   wrongLayer: 0.7, // multiplier when the tap was made on the wrong layer
+  regionMax: 30, // most a miss can earn just for being in the right part of the body
+  regionFalloffMm: 180, // how fast that fades with distance from the target
   skinSlackMm: 10, // surface answers: how far to the side of the structure beneath still counts as a hit
   skinDepthMm: 25, // surface answers: how much deeper than its shallowest point the structure may sit
 };
@@ -891,7 +893,13 @@ function scoreTap(q) {
       }
     }
   }
-  let base = distance === 0 ? SCORE.hit : SCORE.missMax * Math.exp(-distance / falloffFor(q));
+  // A miss earns the larger of two things: closeness to the target itself (steep for a
+  // small target), or a little for being in the right region of the body (shallow, and
+  // the same for every target), so a far miss on a tiny structure isn't a flat zero.
+  let base =
+    distance === 0
+      ? SCORE.hit
+      : Math.max(SCORE.missMax * Math.exp(-distance / falloffFor(q)), SCORE.regionMax * Math.exp(-distance / SCORE.regionFalloffMm));
   if (!rightLayer) base *= SCORE.wrongLayer;
   return { distance, rightLayer, base: Math.round(base), points: Math.round(base) * q.mult };
 }
